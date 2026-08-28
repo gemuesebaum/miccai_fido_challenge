@@ -1,0 +1,13 @@
+data/*
+!data/.gitkeep
+external/*
+!external/.gitkeep
+weights/*
+!weights/.gitkeep
+outputs/*
+!outputs/.gitkeep
+*.egg-info/
+__pycache__/
+.pytest_cache/
+.venv/
+.venv-fido/

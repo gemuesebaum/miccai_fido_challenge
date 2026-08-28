@@ -1,0 +1,28 @@
+FROM pytorch/pytorch:2.7.0-cuda12.8-cudnn9-runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    MPLCONFIGDIR=/tmp/matplotlib
+
+WORKDIR /workspace/miccai_fido
+
+# Keep local development and the challenge container on the same Python minor.
+# This also fails loudly if the upstream mutable tag ever changes its runtime.
+RUN python -c "import sys; assert sys.version_info[:2] == (3, 11), sys.version; print(sys.version)"
+
+COPY requirements/fido-runtime.txt requirements/fido-runtime.txt
+COPY requirements/notebook.txt requirements/notebook.txt
+RUN python -m pip install --no-cache-dir \
+    -r requirements/fido-runtime.txt \
+    -r requirements/notebook.txt
+
+COPY pyproject.toml README.md ./
+COPY src src
+COPY tests tests
+COPY notebooks notebooks
+
+RUN python -m pip install --no-cache-dir --no-deps -e . && \
+    python -c "import torch; assert torch.__version__.split('+')[0] == '2.7.0'; print(torch.__version__, torch.version.cuda)" && \
+    pytest -q
+
+CMD ["jupyter", "lab", "--ip=0.0.0.0", "--allow-root", "--no-browser"]

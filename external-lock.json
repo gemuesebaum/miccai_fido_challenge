@@ -1,0 +1,10 @@
+{
+  "fido": {
+    "repository": "https://github.com/SynthesEyes-GmbH/fido.git",
+    "commit": "4ca1870b8be35e57dee3dd21d52ab6b23a74e04e"
+  },
+  "xoct": {
+    "repository": "https://github.com/uci-cbcl/XOCT.git",
+    "commit": "7d5596b4422e303e64616e8ce85c7620c4e3a133"
+  }
+}
