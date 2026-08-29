@@ -1,0 +1,273 @@
+"""Differentiable, class-aware semantic-mask homography refinement."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from time import perf_counter
+
+import cv2
+import numpy as np
+from numpy.typing import NDArray
+
+from .baseclass import RegistrationResult, TransformRefiner
+
+
+class ClassAwareDiceHomographyRefiner(TransformRefiner):
+    """Refine moving-to-fixed homography by optimizing Dice per semantic class.
+
+    Unlike Dice on a merged foreground mask, a pixel only contributes positively
+    when the same semantic channel overlaps. Optimization happens at
+    ``optimization_shape`` while the returned homography remains in the original
+    input pixel coordinates.
+    """
+
+    def __init__(
+        self,
+        *,
+        iterations: int = 150,
+        learning_rate: float = 1.0,
+        optimization_shape: tuple[int, int] = (256, 256),
+        class_indices: Sequence[int] | None = None,
+        class_weights: Sequence[float] | None = None,
+        device: str | None = None,
+        smooth: float = 1.0,
+        regularization: float = 1e-4,
+        early_stopping_patience: int | None = 30,
+        minimum_delta: float = 1e-5,
+    ) -> None:
+        if iterations <= 0 or learning_rate <= 0:
+            raise ValueError("iterations and learning_rate must be positive")
+        if min(optimization_shape) <= 1:
+            raise ValueError("optimization_shape must contain dimensions > 1")
+        self.iterations = int(iterations)
+        self.learning_rate = float(learning_rate)
+        self.optimization_shape = tuple(map(int, optimization_shape))
+        self.class_indices = None if class_indices is None else tuple(class_indices)
+        self.class_weights = None if class_weights is None else tuple(class_weights)
+        self.device_name = device
+        self.smooth = float(smooth)
+        self.regularization = float(regularization)
+        self.early_stopping_patience = early_stopping_patience
+        self.minimum_delta = float(minimum_delta)
+
+    def refine(
+        self,
+        initial: RegistrationResult,
+        fixed: NDArray[np.generic],
+        moving: NDArray[np.generic],
+    ) -> RegistrationResult:
+        """Refine using ``fixed`` and ``moving`` arrays shaped ``(C,H,W)``."""
+        import torch
+        import torch.nn.functional as functional
+
+        started = perf_counter()
+        fixed_np = self._as_probabilities(fixed, "fixed")
+        moving_np = self._as_probabilities(moving, "moving")
+        if fixed_np.shape[0] != moving_np.shape[0]:
+            raise ValueError("fixed and moving must contain the same number of classes")
+        indices = self.class_indices or tuple(range(fixed_np.shape[0]))
+        if not indices or min(indices) < 0 or max(indices) >= fixed_np.shape[0]:
+            raise ValueError("class_indices are empty or outside the available channels")
+        fixed_np, moving_np = fixed_np[list(indices)], moving_np[list(indices)]
+
+        device = torch.device(
+            self.device_name or ("cuda" if torch.cuda.is_available() else "cpu")
+        )
+        if device.type == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA was requested but is unavailable")
+        output_height, output_width = self.optimization_shape
+        fixed_tensor = torch.as_tensor(fixed_np, device=device)[None]
+        moving_tensor = torch.as_tensor(moving_np, device=device)[None]
+        fixed_tensor = functional.interpolate(
+            fixed_tensor, size=self.optimization_shape, mode="bilinear", align_corners=True
+        )
+        moving_tensor = functional.interpolate(
+            moving_tensor, size=self.optimization_shape, mode="bilinear", align_corners=True
+        )
+
+        weights = torch.ones(len(indices), device=device)
+        if self.class_weights is not None:
+            if len(self.class_weights) != len(indices):
+                raise ValueError("class_weights length must equal selected class count")
+            weights = torch.as_tensor(self.class_weights, dtype=torch.float32, device=device)
+        weights = weights / weights.sum().clamp_min(1e-8)
+
+        full_fixed_shape = fixed_np.shape[1:]
+        full_moving_shape = moving_np.shape[1:]
+        initial_opt = self._rescale_homography(
+            initial.homography,
+            moving_shape=full_moving_shape,
+            fixed_shape=full_fixed_shape,
+            target_moving_shape=self.optimization_shape,
+            target_fixed_shape=self.optimization_shape,
+        )
+        source_corners = torch.tensor(
+            [[0, 0], [output_width - 1, 0], [output_width - 1, output_height - 1], [0, output_height - 1]],
+            dtype=torch.float32,
+            device=device,
+        )
+        initial_matrix = torch.as_tensor(initial_opt, dtype=torch.float32, device=device)
+        target_corners = self._transform_points(initial_matrix, source_corners).detach()
+        corner_offsets = torch.nn.Parameter(torch.zeros((4, 2), device=device))
+        optimizer = torch.optim.Adam([corner_offsets], lr=self.learning_rate)
+
+        history: list[float] = []
+        best_offsets = corner_offsets.detach().clone()
+        stale = 0
+        with torch.no_grad():
+            before_warp = self._warp(moving_tensor, initial_matrix, self.optimization_shape)
+            before_dice = self._per_class_dice(fixed_tensor, before_warp, self.smooth)
+            best_loss = float(1.0 - torch.sum(weights * before_dice))
+
+        def objective():
+            optimizer.zero_grad(set_to_none=True)
+            matrix = self._homography_from_four_points(source_corners, target_corners + corner_offsets)
+            warped = self._warp(moving_tensor, matrix, self.optimization_shape)
+            dice = self._per_class_dice(fixed_tensor, warped, self.smooth)
+            loss = 1.0 - torch.sum(weights * dice)
+            loss = loss + self.regularization * corner_offsets.square().mean()
+            loss.backward()
+            return loss
+
+        for _ in range(self.iterations):
+            objective()
+            optimizer.step()
+            with torch.no_grad():
+                evaluated_matrix = self._homography_from_four_points(
+                    source_corners, target_corners + corner_offsets
+                )
+                evaluated_warp = self._warp(
+                    moving_tensor, evaluated_matrix, self.optimization_shape
+                )
+                evaluated_dice = self._per_class_dice(
+                    fixed_tensor, evaluated_warp, self.smooth
+                )
+                evaluated_loss = 1.0 - torch.sum(weights * evaluated_dice)
+                evaluated_loss += self.regularization * corner_offsets.square().mean()
+            value = float(evaluated_loss)
+            history.append(value)
+            if value < best_loss - self.minimum_delta:
+                best_loss, stale = value, 0
+                best_offsets = corner_offsets.detach().clone()
+            else:
+                stale += 1
+            if self.early_stopping_patience is not None and stale >= self.early_stopping_patience:
+                break
+
+        final_opt_tensor = self._homography_from_four_points(
+            source_corners, target_corners + best_offsets
+        )
+        with torch.no_grad():
+            after_warp = self._warp(moving_tensor, final_opt_tensor, self.optimization_shape)
+            after_dice = self._per_class_dice(fixed_tensor, after_warp, self.smooth)
+        final_opt = final_opt_tensor.detach().cpu().numpy().astype(np.float64)
+        final_full = self._rescale_homography(
+            final_opt,
+            moving_shape=self.optimization_shape,
+            fixed_shape=self.optimization_shape,
+            target_moving_shape=full_moving_shape,
+            target_fixed_shape=full_fixed_shape,
+        )
+        return RegistrationResult(
+            homography=final_full / final_full[2, 2],
+            method="class_aware_soft_dice",
+            runtime_ms=(perf_counter() - started) * 1000,
+            success=np.isfinite(final_full).all(),
+            diagnostics={
+                "device": str(device),
+                "iterations": len(history),
+                "optimization_shape": self.optimization_shape,
+                "selected_class_indices": indices,
+                "loss_history": history,
+                "dice_before": before_dice.detach().cpu().numpy(),
+                "dice_after": after_dice.detach().cpu().numpy(),
+                "mean_dice_before": float(torch.sum(weights * before_dice)),
+                "mean_dice_after": float(torch.sum(weights * after_dice)),
+                "initial_method": initial.method,
+            },
+        )
+
+    @staticmethod
+    def _as_probabilities(value: NDArray[np.generic], name: str) -> NDArray[np.float32]:
+        array = np.asarray(value, dtype=np.float32)
+        if array.ndim != 3:
+            raise ValueError(f"{name} must have shape (C,H,W)")
+        if not np.isfinite(array).all():
+            raise ValueError(f"{name} contains non-finite values")
+        maximum = float(array.max(initial=0))
+        if maximum > 1:
+            array = array / 255.0
+        return np.clip(array, 0, 1)
+
+    @staticmethod
+    def _per_class_dice(fixed, warped, smooth: float):
+        dimensions = (0, 2, 3)
+        intersection = (fixed * warped).sum(dim=dimensions)
+        denominator = fixed.sum(dim=dimensions) + warped.sum(dim=dimensions)
+        return (2 * intersection + smooth) / (denominator + smooth)
+
+    @staticmethod
+    def _warp(moving, moving_to_fixed, output_shape):
+        import torch
+        import torch.nn.functional as functional
+
+        height, width = output_shape
+        yy, xx = torch.meshgrid(
+            torch.arange(height, device=moving.device, dtype=moving.dtype),
+            torch.arange(width, device=moving.device, dtype=moving.dtype),
+            indexing="ij",
+        )
+        fixed_points = torch.stack((xx, yy, torch.ones_like(xx)), dim=-1).reshape(-1, 3).T
+        inverse = torch.linalg.inv(moving_to_fixed)
+        source = inverse @ fixed_points
+        source = source[:2] / source[2:].clamp_min(1e-6)
+        moving_height, moving_width = moving.shape[-2:]
+        grid_x = 2 * source[0] / max(moving_width - 1, 1) - 1
+        grid_y = 2 * source[1] / max(moving_height - 1, 1) - 1
+        grid = torch.stack((grid_x, grid_y), dim=-1).reshape(1, height, width, 2)
+        return functional.grid_sample(
+            moving, grid, mode="bilinear", padding_mode="zeros", align_corners=True
+        )
+
+    @staticmethod
+    def _transform_points(matrix, points):
+        import torch
+
+        homogeneous = torch.cat((points, torch.ones_like(points[:, :1])), dim=1)
+        result = (matrix @ homogeneous.T).T
+        return result[:, :2] / result[:, 2:].clamp_min(1e-6)
+
+    @staticmethod
+    def _homography_from_four_points(source, target):
+        import torch
+
+        rows, values = [], []
+        for (x, y), (u, v) in zip(source, target):
+            zero = torch.zeros_like(x)
+            one = torch.ones_like(x)
+            rows.extend((
+                torch.stack((x, y, one, zero, zero, zero, -u * x, -u * y)),
+                torch.stack((zero, zero, zero, x, y, one, -v * x, -v * y)),
+            ))
+            values.extend((u, v))
+        parameters = torch.linalg.solve(torch.stack(rows), torch.stack(values))
+        one = torch.ones((), dtype=parameters.dtype, device=parameters.device)
+        return torch.cat((parameters, one[None])).reshape(3, 3)
+
+    @staticmethod
+    def _rescale_homography(
+        homography,
+        *,
+        moving_shape,
+        fixed_shape,
+        target_moving_shape,
+        target_fixed_shape,
+    ):
+        def scale(source_shape, target_shape):
+            source_h, source_w = source_shape
+            target_h, target_w = target_shape
+            return np.diag([target_w / source_w, target_h / source_h, 1.0])
+
+        moving_scale = scale(moving_shape, target_moving_shape)
+        fixed_scale = scale(fixed_shape, target_fixed_shape)
+        return fixed_scale @ np.asarray(homography, dtype=np.float64) @ np.linalg.inv(moving_scale)

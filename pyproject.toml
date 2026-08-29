@@ -27,6 +27,12 @@ lightglue = [
     "torch==2.7.0",
     "torchvision==0.22.0",
 ]
+registration = ["SimpleITK>=2.4,<3"]
+training = [
+    "torch==2.7.0",
+    "torchvision==0.22.0",
+]
+hpo = ["optuna>=4,<5"]
 vascx = [
     "torch==2.7.0",
     "torchvision==0.22.0",

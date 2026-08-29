@@ -114,3 +114,186 @@ axis and therefore returns `(slow_scan, fast_scan) = (128, 512)`. XOCT expects
 axial-first input, so its adapter performs the explicit axis move and records it
 in diagnostics. Readers never silently transpose a volume; every order is
 declared through `VolumeGeometry`.
+## Recipe benchmarks
+
+The mask-registration track has a recipe-driven benchmark runner. Its default
+registry deliberately tests large structural choices first: vessels versus all
+classes, Dice refinement versus no refinement, semantic colors versus binary
+union, bilateral class filtering, and rotational RoMa test-time augmentation.
+Numerical thresholds and optimizer settings remain explicit in
+`RecipeSpecification` for later fine sweeps or TPE-based optimization.
+
+List the predefined recipes:
+
+```bash
+python scripts/run_mask_benchmark.py --output outputs/unused --list-recipes
+```
+
+Run or resume a GPU-server experiment. `auto` resolves to CUDA when available:
+
+```bash
+python scripts/run_mask_benchmark.py \
+  --data data/fido_data \
+  --roma-repository external/romav2 \
+  --output outputs/coarse_001 \
+  --device auto \
+  --resume
+```
+
+Submit the same benchmark to the configured A100 Slurm server from the local
+machine (incremental upload is enabled by default):
+
+```bash
+RUN_ID=coarse_001 scripts/remote/submit_fido_mask_benchmark.sh
+```
+
+Select recipes with a comma-separated environment variable, or use
+`SAMPLE_SIZE` for a deterministic scenario-balanced smoke test:
+
+```bash
+RUN_ID=smoke SAMPLE_SIZE=20 \
+RECIPES=semantic_all_classes_dice,semantic_all_classes_no_dice \
+scripts/remote/submit_fido_mask_benchmark.sh
+```
+
+For refinement screening, use the completed coarse run to retain a fixed mix
+of scenarios, excellent registrations, borderline registrations, failures,
+and RoMa-confidence levels:
+
+```bash
+RUN_ID=screening_001 SAMPLE_SIZE=120 SAMPLE_SEED=0 \
+SAMPLING_REFERENCE=outputs/coarse_246571 \
+SAMPLING_REFERENCE_RECIPE=binary_union_dice \
+scripts/remote/submit_fido_mask_benchmark.sh
+```
+
+The selected case IDs and stratum counts are stored once under
+`benchmark_selection` in `run.json`. This subset is for comparative screening;
+the winning recipes must subsequently be confirmed on all cases.
+
+After screening, run the narrowed, resumable Optuna TPE search on the same 150
+cases under three algorithm seeds:
+
+```bash
+RUN_ID=hpo_binary_001 TRIALS=50 SAMPLE_SIZE=150 \
+SAMPLING_REFERENCE=outputs/coarse_246571 \
+SAMPLING_REFERENCE_RECIPE=binary_union_dice \
+scripts/remote/submit_fido_mask_hpo.sh
+```
+
+The search varies direct RoMa mode (`turbo` or `precise`), retained top-match
+fraction, MAGSAC reprojection threshold, and full-resolution Dice iterations,
+learning rate, regularization, patience, and vessel weight. Rotation TTA stays
+at 0/90/180/270 degrees; flips and finer rotations were rejected by screening.
+The objective is official mean FIDO AUC over all case/seed evaluations. The
+SQLite study resumes automatically when the same `RUN_ID` and study name are
+reused. Every trial has a separate `trials/trial_NNNN` directory containing one
+recipe file, one case JSONL, and one summary; `study.json` always identifies the
+current best trial.
+
+The remote project is kept fully separate from REMPE++ at
+`$HOME/miccai_fido`; no remote REMPE++ files, environment, outputs, or external
+checkouts are used.
+
+The submitted Slurm job is defined in
+`scripts/remote/run_fido_mask_benchmark.slurm`. It validates that CUDA is
+actually available before running, even though the Python recipe device stays
+set to `auto`.
+
+Each case/recipe is flushed immediately to `cases.jsonl`. A case row stores
+only its recipe name; complete recipe settings are stored once per run in
+`run.json`, never duplicated across cases. Case records contain the
+initial, final, and reference homographies, source corners, accuracy metrics,
+RoMa and Dice diagnostics, stage timing, full case wall time, and peak GPU
+memory. Dense per-iteration loss histories and inlier masks are omitted from
+the benchmark log. `run.json` records total run time, resolved devices, environment, GPU,
+CUDA, git commit, and complete recipe specifications.
+
+Recipes run sequentially over the complete dataset rather than being
+interleaved case-by-case. During each recipe, one compact progress line is
+printed every 50 cases and again when that recipe finishes. It reports that
+strategy's running percentage at or below 20 pixels, mean AUC, accumulated
+case time, and mean time per case. Change the cadence with
+`--progress-interval`; use `0` to disable it.
+
+Create a compact summary after downloading a run:
+
+```bash
+python scripts/analyze_mask_benchmark.py outputs/coarse_001 \
+  --output outputs/coarse_001/summary.json
+```
+
+## Segmentation training
+
+Training code is isolated under `src/fido_pipeline/training`. Fundus and OCT
+use independent ConvNeXt-Tiny U-Net models. OCT targets are generated at native
+`128×512` en-face resolution by inverse-warping microscope semantic masks with
+the official GT homography; a validity mask excludes pixels outside the source
+microscope image. The volume is never expanded to `512×512×512`: learned and
+fixed projections operate natively, and only collapsed 2D features and targets
+are resized to `512×512`.
+
+Prepare targets after placing all scenarios under `data/raw/Task 2`:
+
+```bash
+python scripts/prepare_oct_training_targets.py \
+  --raw data/raw \
+  --output data/training/oct_targets
+```
+
+First validate several inverse warps interactively in
+`notebooks/12_validate_oct_training_targets.ipynb`. To extract them remotely
+when raw data is already present under `$HOME/miccai_fido/data/raw`:
+
+```bash
+scripts/remote/submit_prepare_oct_targets.sh
+```
+
+For the first incremental upload of the raw PNG tree, explicitly use
+`UPLOAD_RAW=1`; later submissions should leave it at its default `0`:
+
+```bash
+UPLOAD_RAW=1 scripts/remote/submit_prepare_oct_targets.sh
+```
+
+`InMemoryOCTProjectionDataset` subsequently loads the extracted native-grid
+targets and eagerly caches STD, mean, and inverted P10-shadow projections in
+RAM. Raw OCT volumes are released immediately after projection.
+
+Raw en-face images require an explicit horizontal orientation correction after
+inverse warping. This is enabled by default and recorded in the target
+manifest. After changing orientation conventions, regenerate existing targets
+with `--overwrite`.
+
+Train the cheap fixed-projection control or the hybrid raw-volume model:
+
+```bash
+python scripts/train_segmentation.py oct_projection \
+  --validation-scenarios Scenario_08 --output outputs/training/oct_projection
+
+python scripts/train_segmentation.py oct_hybrid \
+  --validation-scenarios Scenario_08 --output outputs/training/oct_hybrid
+```
+
+The primary initial model is the directly cached three-channel en-face model:
+
+```bash
+python scripts/train_segmentation.py oct_enface \
+  --validation-scenarios Scenario_08 \
+  --output outputs/training/oct_enface
+```
+
+It uses an ImageNet-pretrained ConvNeXt-Tiny encoder and multiscale U-Net
+decoder. All layers train from epoch one with encoder LR `1e-4` and decoder LR
+`5e-4`. GPU augmentation jointly resizes and warps projections, labels, and the
+validity mask, then applies OCT intensity/artifact perturbations only to the
+input. Projection sampling is 70% `[STD, mean, P10]` and 10% each for repeated
+STD, mean, and P10. Every epoch validates all four modes; the full stack remains
+the checkpoint-selection mode.
+
+Submit it to the A100 server after target extraction:
+
+```bash
+RUN_ID=oct_enface_v1 VALIDATION_SCENARIOS=Scenario_08 \
+scripts/remote/submit_train_oct_segmentation.sh
+```

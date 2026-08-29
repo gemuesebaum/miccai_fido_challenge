@@ -7,12 +7,11 @@ from .filter import (
 from .lightglue import SIFTLightGlueMatcher
 from .provider import CorrespondenceProvider, MatcherCorrespondenceProvider
 from .romav2 import RoMaV2Matcher
+from .rotation_search import RotationSearchMatcher
 
 __all__ = [
     "ConfidenceThresholdCorrespondenceFilter", "CorrespondenceFilter",
     "CorrespondenceProvider", "MatchResult", "Matcher",
     "MatcherCorrespondenceProvider", "PassThroughCorrespondenceFilter",
-    "RoMaV2Matcher", "SIFTLightGlueMatcher",
+    "RoMaV2Matcher", "RotationSearchMatcher", "SIFTLightGlueMatcher",
 ]
-
-__all__ = ["MatchResult", "Matcher"]

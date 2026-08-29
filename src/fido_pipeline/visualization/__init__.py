@@ -14,9 +14,11 @@ from .segmentation import SegmentationVisualizer
 from .shadow import ShadowProjectionVisualizer
 from .pipeline import RegistrationPipelineVisualizer
 from .reprojection import ReprojectionThresholdVisualizer
+from .class_registration import ClassAwareRegistrationVisualizer
 
 __all__ = [
     "checkerboard",
+    "ClassAwareRegistrationVisualizer",
     "CorrespondenceVisualizer",
     "CorrespondenceFilterVisualizer",
     "EnfaceVisualizer",
