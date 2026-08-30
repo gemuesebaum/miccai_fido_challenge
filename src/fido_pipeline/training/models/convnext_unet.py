@@ -27,7 +27,10 @@ class DecoderBlock(nn.Module):
 class ConvNeXtUNet(nn.Module):
     """ImageNet-pretrained ConvNeXt-Tiny and explicit four-scale decoder."""
 
-    def __init__(self, classes: int, *, pretrained: bool = True, normalize_input: bool = True) -> None:
+    def __init__(
+        self, classes: int, *, pretrained: bool = True,
+        normalize_input: bool = True, deep_supervision: bool = True,
+    ) -> None:
         super().__init__()
         from torchvision.models import ConvNeXt_Tiny_Weights, convnext_tiny
 
@@ -35,11 +38,14 @@ class ConvNeXtUNet(nn.Module):
         backbone = convnext_tiny(weights=weights)
         self.features = backbone.features
         self.normalize_input = bool(normalize_input)
+        self.deep_supervision = bool(deep_supervision)
         self.register_buffer("image_mean", torch.tensor((0.485, 0.456, 0.406))[None, :, None, None])
         self.register_buffer("image_std", torch.tensor((0.229, 0.224, 0.225))[None, :, None, None])
         self.decoder3 = DecoderBlock(768, 384, 384)
         self.decoder2 = DecoderBlock(384, 192, 192)
         self.decoder1 = DecoderBlock(192, 96, 96)
+        self.auxiliary_head_16 = nn.Conv2d(384, classes, 1)
+        self.auxiliary_head_8 = nn.Conv2d(192, classes, 1)
         self.head = nn.Sequential(
             nn.Conv2d(96, 64, 3, padding=1, bias=False),
             nn.GroupNorm(32, 64), nn.GELU(), nn.Conv2d(64, classes, 1),
@@ -55,11 +61,23 @@ class ConvNeXtUNet(nn.Module):
             value = layer(value)
             if index in (1, 3, 5, 7):
                 skips.append(value)
-        value = self.decoder3(skips[3], skips[2])
-        value = self.decoder2(value, skips[1])
-        value = self.decoder1(value, skips[0])
-        value = self.head(value)
-        return functional.interpolate(value, size=output_shape, mode="bilinear", align_corners=False)
+        scale_16 = self.decoder3(skips[3], skips[2])
+        scale_8 = self.decoder2(scale_16, skips[1])
+        scale_4 = self.decoder1(scale_8, skips[0])
+        primary = functional.interpolate(
+            self.head(scale_4), size=output_shape, mode="bilinear", align_corners=False,
+        )
+        if not self.training or not self.deep_supervision:
+            return primary
+        auxiliary_8 = functional.interpolate(
+            self.auxiliary_head_8(scale_8), size=output_shape,
+            mode="bilinear", align_corners=False,
+        )
+        auxiliary_16 = functional.interpolate(
+            self.auxiliary_head_16(scale_16), size=output_shape,
+            mode="bilinear", align_corners=False,
+        )
+        return primary, auxiliary_8, auxiliary_16
 
 
 class FundusConvNeXtUNet(ConvNeXtUNet):

@@ -51,7 +51,7 @@ class MaskRegistrationHPO:
         )
         self.matcher_cache = {}
 
-    def optimize(self, *, trials: int = 50, timeout_seconds: float | None = None):
+    def optimize(self, *, trials: int = 100, timeout_seconds: float | None = None):
         import optuna
 
         sampler = optuna.samplers.TPESampler(
@@ -182,13 +182,16 @@ class MaskRegistrationHPO:
 
     def _suggest(self, trial) -> RecipeSpecification:
         roma_setting = trial.suggest_categorical("roma_setting", ["turbo", "precise"])
-        top_fraction = trial.suggest_float("top_fraction", 0.25, 0.75)
-        reprojection = trial.suggest_float("reprojection_threshold_px", 12.0, 28.0)
-        iterations = trial.suggest_int("dice_iterations", 140, 260, step=20)
-        learning_rate = trial.suggest_float("dice_learning_rate", 0.30, 0.70)
-        regularization = trial.suggest_float("dice_regularization", 2e-6, 5e-5, log=True)
-        patience = trial.suggest_int("dice_early_stopping_patience", 20, 60, step=10)
-        vessel_weight = trial.suggest_float("vessel_weight", 2.0, 5.0)
+        # Continuation space centered on the 50-trial winner. Parameter names,
+        # categorical choices, log flags, and integer steps remain compatible
+        # with the existing Optuna SQLite study.
+        top_fraction = trial.suggest_float("top_fraction", 0.45, 0.90)
+        reprojection = trial.suggest_float("reprojection_threshold_px", 16.0, 24.0)
+        iterations = trial.suggest_int("dice_iterations", 180, 320, step=20)
+        learning_rate = trial.suggest_float("dice_learning_rate", 0.32, 0.55)
+        regularization = trial.suggest_float("dice_regularization", 1e-6, 1e-5, log=True)
+        patience = trial.suggest_int("dice_early_stopping_patience", 10, 40, step=10)
+        vessel_weight = trial.suggest_float("vessel_weight", 4.0, 8.0)
         return RecipeSpecification(
             name=f"hpo_trial_{trial.number:04d}",
             description="Optuna TPE trial around the winning binary-union recipe.",

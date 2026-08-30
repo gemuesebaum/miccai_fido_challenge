@@ -49,6 +49,8 @@ def main() -> None:
             "frame_id": case.metadata["frame_id"], "target": path.name,
             "native_shape": native_shape, "source": "inverse_warped_microscope_probability",
             "horizontal_mirror": not args.no_horizontal_mirror,
+            "inverted_source_classes": annotation.inverted_source_classes,
+            "annotation_convention_flags": annotation.convention_flags,
         })
         if args.progress_interval > 0 and (index % args.progress_interval == 0 or index == len(eligible)):
             print(f"[targets] {index}/{len(eligible)} last={case.case_id} shape={native_shape}", flush=True)

@@ -181,9 +181,10 @@ SAMPLING_REFERENCE_RECIPE=binary_union_dice \
 scripts/remote/submit_fido_mask_hpo.sh
 ```
 
-The search varies direct RoMa mode (`turbo` or `precise`), retained top-match
-fraction, MAGSAC reprojection threshold, and full-resolution Dice iterations,
-learning rate, regularization, patience, and vessel weight. Rotation TTA stays
+The continuation search varies direct RoMa mode (`turbo` or `precise`), top
+match fraction (`0.45–0.70`), MAGSAC threshold (`16–24 px`), Dice iterations
+(`180–320`), learning rate (`0.32–0.55`), regularization (`1e-6–1e-5`),
+patience (`10–40`), and vessel weight (`4–8`). Rotation TTA stays
 at 0/90/180/270 degrees; flips and finer rotations were rejected by screening.
 The objective is official mean FIDO AUC over all case/seed evaluations. The
 SQLite study resumes automatically when the same `RUN_ID` and study name are
@@ -226,12 +227,12 @@ python scripts/analyze_mask_benchmark.py outputs/coarse_001 \
 ## Segmentation training
 
 Training code is isolated under `src/fido_pipeline/training`. Fundus and OCT
-use independent ConvNeXt-Tiny U-Net models. OCT targets are generated at native
-`128×512` en-face resolution by inverse-warping microscope semantic masks with
-the official GT homography; a validity mask excludes pixels outside the source
-microscope image. The volume is never expanded to `512×512×512`: learned and
-fixed projections operate natively, and only collapsed 2D features and targets
-are resized to `512×512`.
+use independent ConvNeXt-Tiny U-Net models. The primary OCT dataset now reads
+the native integer segmentation volume and collapses every nonzero label into
+an independent en-face channel. The previous homography-derived microscope
+targets remain available as a control. The volume is never expanded to
+`512×512×512`: projections operate natively, and only collapsed 2D inputs and
+targets are resized to `512×512` inside the trainer.
 
 Prepare targets after placing all scenarios under `data/raw/Task 2`:
 
@@ -265,6 +266,13 @@ inverse warping. This is enabled by default and recorded in the target
 manifest. After changing orientation conventions, regenerate existing targets
 with `--overwrite`.
 
+The usual raw `ilm.png` convention is inverted relative to every other class:
+black denotes ILM foreground and white denotes background. ILM is decoded
+intrinsically as the smaller of its two binary regions. Normal black foreground
+is inverted; an already-correct minority white foreground is retained and
+emits a warning. Per-case `inverted_source_classes` and
+`annotation_convention_flags` are stored in the manifest.
+
 Train the cheap fixed-projection control or the hybrid raw-volume model:
 
 ```bash
@@ -275,12 +283,13 @@ python scripts/train_segmentation.py oct_hybrid \
   --validation-scenarios Scenario_08 --output outputs/training/oct_hybrid
 ```
 
-The primary initial model is the directly cached three-channel en-face model:
+The primary model uses the directly cached three-channel en-face input and the
+true native OCT labels:
 
 ```bash
-python scripts/train_segmentation.py oct_enface \
-  --validation-scenarios Scenario_08 \
-  --output outputs/training/oct_enface
+python scripts/train_segmentation.py oct_native_enface \
+  --validation-scenarios Scenario_09 --test-scenarios Scenario_10 \
+  --output outputs/training/oct_native_enface
 ```
 
 It uses an ImageNet-pretrained ConvNeXt-Tiny encoder and multiscale U-Net
@@ -290,10 +299,71 @@ validity mask, then applies OCT intensity/artifact perturbations only to the
 input. Projection sampling is 70% `[STD, mean, P10]` and 10% each for repeated
 STD, mean, and P10. Every epoch validates all four modes; the full stack remains
 the checkpoint-selection mode.
+Validation history reports Dice for every native integer label. Label 3 is the
+confirmed vessel correspondence and label 12 the confirmed forceps
+correspondence, so best-model selection uses their vessel/topology/tool score.
+After early stopping, `best.pt` is automatically restored and evaluated once
+on the held-out test scenario. The result is written to `test.json` and copied
+into `run.json`.
 
 Submit it to the A100 server after target extraction:
 
 ```bash
-RUN_ID=oct_enface_v1 VALIDATION_SCENARIOS=Scenario_08 \
+RUN_ID=oct_native_v1 VALIDATION_SCENARIOS=Scenario_09 TEST_SCENARIOS=Scenario_10 \
 scripts/remote/submit_train_oct_segmentation.sh
 ```
+
+For ten scenarios this produces the requested 8/1/1 split: Scenario 09 is used
+only for validation/checkpoint selection, Scenario 10 is touched only by the
+final test, and the remaining eight scenarios train the model.
+
+Upload the raw PNG tree independently and resume safely after interruptions:
+
+```bash
+scripts/remote/upload_fido_raw.sh
+```
+
+If the shared Google Drive folder is publicly readable, download it directly
+on the remote host instead:
+
+```bash
+scripts/remote/download_fido_raw_gdrive.sh
+```
+
+This uses `gdown` through `uvx`, resumes partial downloads, never deletes
+existing data, and deliberately fails rather than accepting a folder truncated
+by Google Drive's anonymous listing limits. Restricted folders require a
+one-time authenticated `rclone` setup instead.
+
+PNG files are already compressed, so rsync deliberately avoids another local
+archive/compression pass. Re-running the command transfers only missing or
+changed data. Download one completed run with:
+
+```bash
+scripts/remote/download_training_run.sh oct_native_v1
+```
+
+Each training directory is self-contained: `run.json` stores configuration,
+environment, Git commit, exact train/validation case IDs, cache information,
+status, and best score; `metrics.jsonl` stores one durable row per epoch;
+`history.json` is the convenient complete history; `tensorboard/` contains
+event files; and `best.pt`/`latest.pt` contain reproducible checkpoints. View
+all downloaded runs together with:
+
+```bash
+tensorboard --logdir outputs/training
+```
+
+Run the exact projection/model path locally on CPU and optionally save both
+512-square and native-grid probabilities:
+
+```bash
+python scripts/run_oct_segmentation_inference.py \
+  --checkpoint outputs/training/oct_native_v1/best.pt \
+  --raw data/raw --case-index 0 --device cpu \
+  --output outputs/inference/example.npz
+```
+
+Inference timing includes creation of STD, mean, and P10 projections. CPU is
+the default, but its compliance with the FIDO time budget must be established
+by benchmarking the target machine.

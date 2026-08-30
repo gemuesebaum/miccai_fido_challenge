@@ -2,11 +2,15 @@ import numpy as np
 import pytest
 
 from fido_pipeline.training import (
-    InMemoryOCTProjectionDataset, MultilabelSegmentationLoss, OCTTarget,
+    FundusSegmentationAugmentation, InMemoryNativeFundusDataset,
+    InMemoryNativeOCTProjectionDataset, InMemoryOCTProjectionDataset,
+    MultilabelSegmentationLoss, OCTTarget,
     OCTAugmentationConfiguration, OCTSegmentationAugmentation,
     OCTTargetGenerator, OCTTargetStore, RawMicroscopeAnnotationReader,
-    apply_projection_mode,
-    grouped_scenario_split,
+    OCTSegmentationInferenceEngine, TrainingRunMonitor, apply_projection_mode,
+    SegmentationTrainer, TrainerConfiguration, presence_balanced_sampler,
+    ToolObjectConsistencyPostprocessor,
+    grouped_scenario_split, grouped_scenario_train_validation_test_split,
 )
 from test_fido_dataset import build_case
 
@@ -77,13 +81,69 @@ def test_raw_microscope_annotation_reader(tmp_path):
     directory = reference.microscope_path.parent / "Segmentation"
     directory.mkdir()
     reader = RawMicroscopeAnnotationReader()
-    for index, (_, filename) in enumerate(reader.CLASS_FILES):
-        Image.fromarray(np.full((12, 14), index * 20, dtype=np.uint8)).save(directory / filename)
+    for class_name, filename in reader.CLASS_FILES:
+        mask = np.zeros((12, 14), dtype=np.uint8)
+        if class_name == "vessels":
+            mask[2:5, 2:7] = 255
+        elif class_name == "ilm":
+            mask.fill(255); mask[3:5, 3:5] = 0
+        Image.fromarray(mask).save(directory / filename)
     assert reader.available(reference)
     annotation = reader.load(reference)
     assert annotation.case_id == reference.case_id
     assert annotation.class_names[0] == "vessels"
     assert annotation.probability.shape == (5, 12, 14)
+    assert annotation.probability[1].sum() == 4
+    assert annotation.inverted_source_classes == ("ilm",)
+    assert annotation.convention_flags == ()
+
+
+def test_raw_annotation_reader_handles_already_correct_ilm_convention(tmp_path):
+    from fido_pipeline.data import FidoDataset
+    from PIL import Image
+
+    build_case(tmp_path)
+    reference = FidoDataset(tmp_path).references[0]
+    directory = reference.microscope_path.parent / "Segmentation"
+    directory.mkdir()
+    reader = RawMicroscopeAnnotationReader()
+    for class_name, filename in reader.CLASS_FILES:
+        # If ILM unexpectedly changes to conventional white foreground, the
+        # configured inversion makes it enormous and this check must stop us.
+        mask = np.zeros((12, 14), dtype=np.uint8)
+        if class_name == "vessels": mask[1:3, 1:4] = 255
+        if class_name == "ilm": mask[5:7, 5:7] = 255
+        Image.fromarray(mask).save(directory / filename)
+    with pytest.warns(RuntimeWarning, match="already_white_foreground"):
+        annotation = reader.load(reference)
+    assert annotation.probability[1].sum() == 4
+    assert annotation.inverted_source_classes == ()
+    assert annotation.convention_flags
+
+
+def test_in_memory_native_fundus_dataset_uses_exact_masks(tmp_path):
+    from fido_pipeline.data import FidoDataset
+    from PIL import Image
+
+    build_case(tmp_path)
+    reference = FidoDataset(tmp_path).references[0]
+    directory = reference.microscope_path.parent / "Segmentation"
+    directory.mkdir()
+    reader = RawMicroscopeAnnotationReader()
+    for class_name, filename in reader.CLASS_FILES:
+        mask = np.zeros((12, 14), dtype=np.uint8)
+        if class_name == "vessels": mask[2:5, 3:8] = 255
+        if class_name == "ilm": mask.fill(255); mask[4:6, 5:8] = 0
+        Image.fromarray(mask).save(directory / filename)
+    dataset = InMemoryNativeFundusDataset(tmp_path, cache_shape=(12, 14))
+    sample = dataset[0]
+    assert dataset.class_names == reader.class_names
+    assert sample["input"].shape == (3, 12, 14)
+    assert sample["target"].shape == (5, 12, 14)
+    assert sample["target"][0].sum() == 15
+    assert sample["target"][1].sum() == 6
+    assert set(np.unique(sample["target"])) == {0., 1.}
+    assert dataset.cache_bytes > 0
 
 
 def test_grouped_split_never_mixes_validation_scenario():
@@ -91,6 +151,16 @@ def test_grouped_split_never_mixes_validation_scenario():
     train, valid = grouped_scenario_split(case_ids, validation_scenarios=("Scenario_02",))
     assert train == [0, 1]
     assert valid == [2]
+
+
+def test_grouped_three_way_split_keeps_test_held_out():
+    case_ids = ["Scenario_01_00000", "Scenario_02_00000", "Scenario_03_00000"]
+    train, valid, test = grouped_scenario_train_validation_test_split(
+        case_ids, validation_scenarios=("Scenario_02",), test_scenarios=("Scenario_03",),
+    )
+    assert train == [0]
+    assert valid == [1]
+    assert test == [2]
 
 
 def test_fixed_and_learned_projection_shapes():
@@ -117,6 +187,37 @@ def test_multilabel_loss_honors_valid_mask():
     loss.backward()
 
 
+def test_topk_loss_and_deep_supervision_backpropagate_all_outputs():
+    torch = pytest.importorskip("torch")
+    outputs = tuple(
+        torch.zeros((2, 2, 8, 8), requires_grad=True) for _ in range(3)
+    )
+    target = torch.zeros_like(outputs[0]); target[:, 0, 2:6, 2:6] = 1
+    loss, metrics = MultilabelSegmentationLoss(
+        class_weights=(2, 1), vessel_cldice_weight=0,
+        topk_fraction=.1, deep_supervision_weights=(1, .5, .25),
+    )(outputs, target)
+    assert set(metrics) >= {"topk_bce", "deep_supervision_loss", "primary_loss"}
+    loss.backward()
+    assert all(output.grad is not None for output in outputs)
+
+
+def test_presence_balanced_sampler_prefers_rare_positive_cases():
+    class Dataset:
+        targets = (
+            np.array([[[1]], [[0]]], np.float32),
+            np.array([[[1]], [[0]]], np.float32),
+            np.array([[[1]], [[1]]], np.float32),
+        )
+
+        def __getitem__(self, index):
+            return {"target": self.targets[index]}
+
+    sampler = presence_balanced_sampler(Dataset(), range(3), maximum_weight=5, seed=4)
+    assert sampler.weights[2] > sampler.weights[0]
+    assert len(list(sampler)) == 3
+
+
 def test_in_memory_projection_dataset_caches_native_grid(tmp_path):
     build_case(tmp_path, depth=4, size=6)
     target_root = tmp_path / "targets"
@@ -131,6 +232,35 @@ def test_in_memory_projection_dataset_caches_native_grid(tmp_path):
     assert dataset.projection_names == ("full_std", "full_mean", "p10_shadow")
     assert sample["input"].shape == (3, 4, 6)
     assert sample["target"].shape == (5, 4, 6)
+    assert dataset.cache_bytes > 0
+
+
+def test_native_oct_projection_dataset_uses_volume_labels(tmp_path):
+    from PIL import Image
+
+    build_case(tmp_path, depth=4, size=6)
+    volume_dir = (
+        tmp_path / "Task 2" / "scenario_a" / "iOCT Microscope" / "Volume" / "00001"
+    )
+    segmentation_dir = volume_dir / "Segmentation"
+    segmentation_dir.mkdir()
+    for index in range(4):
+        labels = np.zeros((6, 6), dtype=np.uint8)
+        labels[1:3, index:index + 2] = 3
+        if index == 2:
+            labels[4, 4] = 12
+        Image.fromarray(labels).save(segmentation_dir / f"{index:05d}.png")
+
+    dataset = InMemoryNativeOCTProjectionDataset(tmp_path)
+    sample = dataset[0]
+    assert dataset.label_ids == (3, 12)
+    assert dataset.class_names == ("label_3", "label_12")
+    assert dataset.projection_names == ("full_std", "full_mean", "p10_shadow")
+    assert sample["input"].shape == (3, 4, 6)
+    assert sample["target"].shape == (2, 4, 6)
+    assert sample["target"][0].sum() == 8
+    assert sample["target"][1].sum() == 1
+    assert sample["valid"].all()
     assert dataset.cache_bytes > 0
 
 
@@ -164,3 +294,74 @@ def test_oct_augmentation_joint_output_contract():
     assert warped_target.shape == (2, 5, 32, 40)
     assert warped_valid.shape == (2, 1, 32, 40)
     assert set(torch.unique(warped_valid).tolist()) <= {0., 1.}
+
+
+def test_fundus_augmentation_preserves_joint_contract():
+    torch = pytest.importorskip("torch")
+    image = torch.rand(2, 3, 32, 40)
+    target = torch.rand(2, 5, 32, 40)
+    valid = torch.ones(2, 1, 32, 40)
+    output, warped_target, warped_valid = FundusSegmentationAugmentation()(
+        image, target, valid,
+    )
+    assert output.shape == (2, 3, 512, 512)
+    assert warped_target.shape == (2, 5, 512, 512)
+    assert warped_valid.shape == (2, 1, 512, 512)
+
+
+def test_cpu_oct_inference_returns_named_native_probabilities():
+    torch = pytest.importorskip("torch")
+    from fido_pipeline.data import FidoCase, VolumeGeometry
+
+    model = torch.nn.Conv2d(3, 5, 1)
+    case = FidoCase(
+        "case", np.random.default_rng(2).integers(0, 255, (8, 12, 16), dtype=np.uint8),
+        np.zeros((20, 24, 3), dtype=np.uint8),
+        geometry=VolumeGeometry(axis_order=("slow_scan", "axial", "fast_scan")),
+    )
+    result = OCTSegmentationInferenceEngine(
+        model=model, device="cpu", output_shape=(32, 40)
+    ).predict(case)
+    assert result.probability.shape == (5, 32, 40)
+    assert result.native_probability.shape == (5, 8, 16)
+    assert result.class_names[0] == "vessels"
+    assert result.device == "cpu"
+
+
+def test_training_monitor_writes_portable_jsonl(tmp_path):
+    monitor = TrainingRunMonitor(tmp_path, {"dataset_cases": 3})
+    monitor.log_epoch({"epoch": 1, "validation": {"loss": .4}})
+    monitor.finish(status="complete", epochs=1, best_score=.7)
+    run = __import__("json").loads((tmp_path / "run.json").read_text())
+    assert run["status"] == "complete"
+    assert run["best_selection_score"] == .7
+    assert len((tmp_path / "metrics.jsonl").read_text().splitlines()) == 1
+
+
+def test_structured_tool_losses_are_finite_and_backpropagate():
+    torch = pytest.importorskip("torch")
+    logits = torch.randn(2, 5, 16, 16, requires_grad=True)
+    target = torch.zeros_like(logits)
+    target[:, 2, 2:7, 2:7] = 1
+    target[:, 3, 10:14, 10:14] = 1
+    loss, metrics = MultilabelSegmentationLoss(
+        class_weights=(3, .25, 1, .5, .5), vessel_cldice_weight=.1,
+        tool_indices=(2, 3, 4), topk_bce_mix=0,
+    )(logits, target)
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert logits.grad is not None
+    assert set(metrics) >= {
+        "tool_identity_loss", "tool_union_dice_loss", "tool_separation_loss",
+    }
+
+
+def test_tool_object_consistency_assigns_one_identity_per_component():
+    probability = np.zeros((5, 12, 12), np.float32)
+    probability[2, 2:8, 2:5] = .9
+    probability[3, 2:8, 5:8] = .8
+    result = ToolObjectConsistencyPostprocessor(
+        (2, 3, 4), minimum_component_pixels=1,
+    )(probability)
+    active_tool_classes = (result[2:5].reshape(3, -1).max(axis=1) > 0).sum()
+    assert active_tool_classes == 1

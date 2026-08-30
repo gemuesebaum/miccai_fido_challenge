@@ -114,8 +114,46 @@ class RecipeRegistry:
             dice_iterations=120,
             dice_learning_rate=0.5,
         )
+        first_hpo_winner = replace(
+            base,
+            name="hpo_winner_auc06656",
+            description="First fixed HPO winner (screening AUC 0.66561).",
+            tier="fixed_hpo",
+            roma_setting="turbo",
+            top_fraction=0.5723283690762143,
+            reprojection_threshold_px=19.941003756039716,
+            dice_optimization_shape=(512, 512),
+            dice_iterations=220,
+            dice_learning_rate=0.4290536408204774,
+            dice_regularization=2.7178975135325025e-6,
+            dice_early_stopping_patience=20,
+            dice_class_weights=(
+                ("vessels", 4.9737287255568905), ("forceps", 1.0),
+                ("endoilluminator", 0.5), ("cannula", 0.5),
+            ),
+        )
+        latest_hpo_winner = replace(
+            base,
+            name="hpo_winner_auc06740",
+            description="Latest fixed HPO winner (screening AUC 0.67397).",
+            tier="fixed_hpo",
+            roma_setting="turbo",
+            top_fraction=0.6905390123985046,
+            reprojection_threshold_px=22.425237327402055,
+            dice_optimization_shape=(512, 512),
+            dice_iterations=320,
+            dice_learning_rate=0.32754202294095824,
+            dice_regularization=1.1968164986297455e-6,
+            dice_early_stopping_patience=30,
+            dice_class_weights=(
+                ("vessels", 7.32038031528287), ("forceps", 1.0),
+                ("endoilluminator", 0.5), ("cannula", 0.5),
+            ),
+        )
         return (
             base,
+            first_hpo_winner,
+            latest_hpo_winner,
             replace(
                 base,
                 name="tta_step45",

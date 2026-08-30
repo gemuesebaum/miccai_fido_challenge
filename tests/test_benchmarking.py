@@ -1,6 +1,7 @@
 import json
 
 import numpy as np
+import pytest
 
 from fido_pipeline.benchmarking import (
     BenchmarkRunAnalyzer,
@@ -86,13 +87,28 @@ def test_comparator_is_paired_by_case_id(tmp_path):
 
 def test_default_registry_is_bounded_refinement_screen():
     registry = RecipeRegistry()
-    assert 10 <= len(registry.names) <= 20
+    assert 10 <= len(registry.names) <= 22
     assert "binary_baseline" in registry.names
+    assert "hpo_winner_auc06656" in registry.names
+    assert "hpo_winner_auc06740" in registry.names
     assert "tta_step45" in registry.names
     assert "roma_precise_if_better" in registry.names
     assert "dice_512_it120_lr050" in registry.names
     assert all(registry.specification(name).representation == "binary" for name in registry.names)
     assert all(registry.specification(name).device == "auto" for name in registry.names)
+
+
+def test_fixed_hpo_winners_preserve_reported_parameters():
+    registry = RecipeRegistry()
+    first = registry.specification("hpo_winner_auc06656")
+    latest = registry.specification("hpo_winner_auc06740")
+    assert first.top_fraction == pytest.approx(0.5723283690762143)
+    assert first.dice_iterations == 220
+    assert dict(first.dice_class_weights)["vessels"] == pytest.approx(4.9737287255568905)
+    assert latest.top_fraction == pytest.approx(0.6905390123985046)
+    assert latest.reprojection_threshold_px == pytest.approx(22.425237327402055)
+    assert latest.dice_iterations == 320
+    assert dict(latest.dice_class_weights)["vessels"] == pytest.approx(7.32038031528287)
 
 
 def test_scenario_systematic_subset_is_deterministic_and_balanced():
@@ -154,4 +170,6 @@ def test_hpo_search_keeps_screening_rejections_fixed(tmp_path):
     assert not specification.tta_horizontal_flip
     assert not specification.tta_vertical_flip
     assert specification.dice_optimization_shape == (512, 512)
-    assert .25 <= specification.top_fraction <= .75
+    assert .45 <= specification.top_fraction <= .70
+    assert 180 <= specification.dice_iterations <= 320
+    assert 4 <= dict(specification.dice_class_weights)["vessels"] <= 8

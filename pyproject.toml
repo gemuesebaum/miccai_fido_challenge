@@ -29,6 +29,8 @@ lightglue = [
 ]
 registration = ["SimpleITK>=2.4,<3"]
 training = [
+    "monai>=1.4,<2",
+    "tensorboard>=2.18,<3",
     "torch==2.7.0",
     "torchvision==0.22.0",
 ]

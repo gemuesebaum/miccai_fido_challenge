@@ -152,3 +152,40 @@ class OCTSegmentationAugmentation(nn.Module):
     @staticmethod
     def _uniform(batch, low, high, *, image):
         return torch.rand(batch, device=image.device, dtype=image.dtype) * (high - low) + low
+
+
+@dataclass(frozen=True, slots=True)
+class FundusAugmentationConfiguration(OCTAugmentationConfiguration):
+    """Strong joint geometry and RGB perturbations for microscope images."""
+
+    projection_mode_probabilities: tuple[float, float, float, float] = (1., 0., 0., 0.)
+    scale_range: tuple[float, float] = (.85, 1.18)
+    maximum_translation_fraction: float = .08
+    elastic_probability: float = .30
+    maximum_elastic_displacement_px: float = 7.0
+    brightness_range: tuple[float, float] = (.75, 1.25)
+    contrast_range: tuple[float, float] = (.75, 1.25)
+    gamma_range: tuple[float, float] = (.65, 1.5)
+    noise_probability: float = .30
+    maximum_noise_std: float = .03
+    blur_probability: float = .20
+    stripe_probability: float = 0.0
+    maximum_stripe_amplitude: float = 0.0
+    color_gain_range: tuple[float, float] = (.85, 1.15)
+
+
+class FundusSegmentationAugmentation(OCTSegmentationAugmentation):
+    """CF augmentation without OCT channel repetition or stripe artifacts."""
+
+    def __init__(self, configuration: FundusAugmentationConfiguration | None = None) -> None:
+        super().__init__(configuration or FundusAugmentationConfiguration())
+
+    def _sample_projection_modes(self, image):
+        return image
+
+    def _photometric(self, image):
+        image = super()._photometric(image)
+        low, high = self.configuration.color_gain_range
+        gains = self._uniform(image.shape[0] * image.shape[1], low, high, image=image)
+        gains = gains.reshape(image.shape[0], image.shape[1], 1, 1)
+        return image * gains

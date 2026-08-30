@@ -31,9 +31,17 @@ class MultilabelSegmentationLoss(nn.Module):
         class_weights: tuple[float, ...] | list[float],
         bce_weight: float = 1.0,
         dice_weight: float = 1.0,
-        vessel_cldice_weight: float = 0.2,
+        vessel_cldice_weight: float = 0.1,
         vessel_index: int = 0,
         skeleton_iterations: int = 10,
+        topk_fraction: float = 0.15,
+        topk_bce_mix: float = 0.0,
+        tool_indices: tuple[int, ...] = (),
+        tool_identity_weight: float = 0.25,
+        tool_union_dice_weight: float = 0.25,
+        tool_separation_weight: float = 0.1,
+        tool_separation_radius: int = 2,
+        deep_supervision_weights: tuple[float, ...] = (1.0, 0.5, 0.25),
     ) -> None:
         super().__init__()
         self.register_buffer("class_weights", torch.tensor(class_weights, dtype=torch.float32))
@@ -42,15 +50,79 @@ class MultilabelSegmentationLoss(nn.Module):
         self.cldice_weight = float(vessel_cldice_weight)
         self.vessel_index = int(vessel_index)
         self.skeleton_iterations = int(skeleton_iterations)
+        if not 0 < topk_fraction <= 1:
+            raise ValueError("topk_fraction must be in (0, 1]")
+        if not 0 <= topk_bce_mix <= 1:
+            raise ValueError("topk_bce_mix must be in [0, 1]")
+        if not deep_supervision_weights or min(deep_supervision_weights) < 0:
+            raise ValueError("deep supervision weights must be non-negative")
+        self.topk_fraction = float(topk_fraction)
+        self.topk_bce_mix = float(topk_bce_mix)
+        self.tool_indices = tuple(map(int, tool_indices))
+        self.tool_identity_weight = float(tool_identity_weight)
+        self.tool_union_dice_weight = float(tool_union_dice_weight)
+        self.tool_separation_weight = float(tool_separation_weight)
+        self.tool_separation_radius = int(tool_separation_radius)
+        if len(set(self.tool_indices)) != len(self.tool_indices):
+            raise ValueError("tool indices must be unique")
+        if self.tool_separation_radius < 0:
+            raise ValueError("tool separation radius cannot be negative")
+        self.deep_supervision_weights = tuple(map(float, deep_supervision_weights))
 
     def forward(self, logits, target, valid=None):
+        if isinstance(logits, (tuple, list)):
+            if len(logits) > len(self.deep_supervision_weights):
+                raise ValueError("not enough deep-supervision weights for model outputs")
+            outputs = []
+            for output in logits:
+                outputs.append(self._single(output, target, valid))
+            weights = logits[0].new_tensor(
+                self.deep_supervision_weights[:len(outputs)]
+            )
+            weights = weights / weights.sum().clamp_min(1e-8)
+            total = sum(weight * item[0] for weight, item in zip(weights, outputs))
+            metrics = dict(outputs[0][1])
+            metrics["loss"] = total.detach()
+            metrics["deep_supervision_loss"] = total.detach()
+            metrics["primary_loss"] = outputs[0][0].detach()
+            return total, metrics
+        return self._single(logits, target, valid)
+
+    def _single(self, logits, target, valid=None):
         if logits.shape != target.shape:
             raise ValueError(f"logits and target differ: {logits.shape} != {target.shape}")
         mask = torch.ones_like(target[:, :1]) if valid is None else valid
         mask = mask.expand_as(target)
         weights = self.class_weights.to(logits)[None, :, None, None]
-        bce = functional.binary_cross_entropy_with_logits(logits, target, reduction="none")
-        bce = (bce * mask * weights).sum() / (mask * weights).sum().clamp_min(1)
+        pixel_bce = functional.binary_cross_entropy_with_logits(
+            logits, target, reduction="none"
+        )
+        class_topk_losses = []
+        class_full_losses = []
+        for class_index in range(logits.shape[1]):
+            values = pixel_bce[:, class_index][mask[:, class_index] > 0]
+            if values.numel() == 0:
+                class_topk_losses.append(logits.new_tensor(0.0))
+                class_full_losses.append(logits.new_tensor(0.0))
+                continue
+            count = max(1, int(round(self.topk_fraction * values.numel())))
+            class_topk_losses.append(
+                torch.topk(values, count, sorted=False).values.mean()
+            )
+            class_full_losses.append(values.mean())
+        class_topk_losses = torch.stack(class_topk_losses)
+        class_full_losses = torch.stack(class_full_losses)
+        class_weights = self.class_weights.to(logits)
+        topk_bce = (
+            class_topk_losses * class_weights
+        ).sum() / class_weights.sum().clamp_min(1)
+        full_bce = (
+            class_full_losses * class_weights
+        ).sum() / class_weights.sum().clamp_min(1)
+        bce = (
+            (1 - self.topk_bce_mix) * full_bce
+            + self.topk_bce_mix * topk_bce
+        )
         probability = torch.sigmoid(logits) * mask
         truth = target * mask
         dimensions = (0, 2, 3)
@@ -67,8 +139,62 @@ class MultilabelSegmentationLoss(nn.Module):
             precision = (predicted_skeleton * true_vessel).sum() / predicted_skeleton.sum().clamp_min(1e-6)
             sensitivity = (true_skeleton * predicted_vessel).sum() / true_skeleton.sum().clamp_min(1e-6)
             cldice_loss = 1 - (2 * precision * sensitivity) / (precision + sensitivity).clamp_min(1e-6)
-        total = self.bce_weight * bce + self.dice_weight * dice_loss + self.cldice_weight * cldice_loss
+        tool_identity_loss = logits.new_tensor(0.0)
+        tool_union_dice_loss = logits.new_tensor(0.0)
+        tool_separation_loss = logits.new_tensor(0.0)
+        if self.tool_indices:
+            indices = torch.as_tensor(self.tool_indices, device=logits.device)
+            tool_logits = logits.index_select(1, indices)
+            tool_truth = truth.index_select(1, indices)
+            tool_probability = probability.index_select(1, indices)
+            tool_foreground = tool_truth.amax(dim=1)
+
+            # On labelled tool pixels, force one identity to win instead of allowing
+            # several independent sigmoid heads to explain the same object.
+            identity_target = tool_truth.argmax(dim=1)
+            identity_ce = functional.cross_entropy(tool_logits, identity_target, reduction="none")
+            foreground_valid = tool_foreground > 0.5
+            if foreground_valid.any():
+                tool_identity_loss = identity_ce[foreground_valid].mean()
+
+            predicted_union = 1 - torch.prod(1 - tool_probability.clamp(0, 1), dim=1)
+            union_intersection = (predicted_union * tool_foreground).sum()
+            union_denominator = predicted_union.sum() + tool_foreground.sum()
+            tool_union_dice_loss = 1 - (2 * union_intersection + 1) / (union_denominator + 1)
+
+            # Penalize different tool identities not only when they overlap, but
+            # also when they touch within the configured object-separation radius.
+            radius = self.tool_separation_radius
+            kernel = 2 * radius + 1
+            pair_losses = []
+            for first in range(tool_probability.shape[1]):
+                for second in range(first + 1, tool_probability.shape[1]):
+                    neighbour = functional.max_pool2d(
+                        tool_probability[:, second:second + 1], kernel,
+                        stride=1, padding=radius,
+                    )
+                    pair_losses.append((tool_probability[:, first:first + 1] * neighbour).mean())
+                    reverse = functional.max_pool2d(
+                        tool_probability[:, first:first + 1], kernel,
+                        stride=1, padding=radius,
+                    )
+                    pair_losses.append((tool_probability[:, second:second + 1] * reverse).mean())
+            if pair_losses:
+                tool_separation_loss = torch.stack(pair_losses).mean()
+
+        total = (
+            self.bce_weight * bce + self.dice_weight * dice_loss
+            + self.cldice_weight * cldice_loss
+            + self.tool_identity_weight * tool_identity_loss
+            + self.tool_union_dice_weight * tool_union_dice_loss
+            + self.tool_separation_weight * tool_separation_loss
+        )
         return total, {
-            "loss": total.detach(), "bce": bce.detach(), "dice_loss": dice_loss.detach(),
+            "loss": total.detach(), "bce": bce.detach(),
+            "full_bce": full_bce.detach(), "topk_bce": topk_bce.detach(),
+            "dice_loss": dice_loss.detach(),
             "cldice_loss": cldice_loss.detach(), "dice_per_class": dice_per_class.detach(),
+            "tool_identity_loss": tool_identity_loss.detach(),
+            "tool_union_dice_loss": tool_union_dice_loss.detach(),
+            "tool_separation_loss": tool_separation_loss.detach(),
         }

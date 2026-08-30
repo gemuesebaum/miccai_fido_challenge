@@ -24,7 +24,10 @@ def main() -> None:
     parser.add_argument("--sample-seed", type=int, default=0)
     parser.add_argument("--repetition-seeds", nargs="+", type=int, default=(17, 29, 43))
     parser.add_argument("--sampler-seed", type=int, default=2026)
-    parser.add_argument("--trials", type=int, default=50)
+    parser.add_argument(
+        "--trials", type=int, default=100,
+        help="Number of additional trials to append to the resumable study.",
+    )
     parser.add_argument("--timeout-hours", type=float, default=None)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--study-name", default="binary_union_refinement_tpe")
