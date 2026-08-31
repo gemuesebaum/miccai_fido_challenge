@@ -11,7 +11,11 @@ import numpy as np
 import torch
 
 from .datasets import InMemoryNativeFundusDataset
-from .models import FundusConvNeXtUNet
+from .models import (
+    FundusConvNeXtUNet, FundusHighResolutionConvNeXtUNet,
+    FundusNNUNetV2, FundusNNUNetV2ClassRefine, FundusNNUNetV2VesselRest,
+)
+from .segmentation_inference import SegmentationInferenceEngine
 
 
 class FundusTrainingRunAnalyzer:
@@ -45,12 +49,181 @@ class FundusTrainingRunAnalyzer:
         self._cached_probabilities: np.ndarray | None = None
         self._cached_targets: np.ndarray | None = None
         self._cached_valid: np.ndarray | None = None
+        self._predictions: dict[str, object] = {}
+
+    def analyze(
+        self, raw_root: str | Path | None = None, *, split: str = "test", device: str = "auto",
+        tta: str = "none", object_consistency: bool = True,
+        threshold: float | None = None, representative_score: str = "mean_present_dice",
+        object_discovery_dilation_px: int = 8,
+        qualitative_cases: int = 3, case_ids: Sequence[str] | None = None,
+        random_seed: int = 0,
+        show: bool = True,
+    ) -> dict:
+        """Analyze stored metrics and optionally infer only a few qualitative cases.
+
+        ``raw_root=None`` performs no image loading or inference. When images are
+        requested, only ``qualitative_cases`` randomly selected IDs (or explicit
+        ``case_ids``) are loaded rather than reconstructing the complete split.
+        """
+        rows = []
+        if raw_root is not None and (qualitative_cases > 0 or case_ids):
+            rows = self.evaluate_split(
+                raw_root, split=split, device=device, tta=tta,
+                object_consistency=object_consistency, threshold=threshold,
+                object_discovery_dilation_px=object_discovery_dilation_px,
+                maximum_cases=qualitative_cases, case_ids=case_ids,
+                random_seed=random_seed,
+            )
+        report = {
+            "summary": self.summary(), "cases": rows,
+            "learning_curves": self.plot_learning_curves(),
+            "final_metrics": self.plot_final_metrics(),
+        }
+        if rows:
+            report["qualitative_cases"] = self.plot_representative_cases(
+                score=representative_score,
+            )
+        if show:
+            from IPython.display import display
+            display(report["summary"])
+            for name in ("learning_curves", "final_metrics", "qualitative_cases"):
+                if name not in report:
+                    continue
+                display(report[name])
+        return report
+
+    def analyze_metadata(self, *, show: bool = True) -> dict:
+        """Plot every stored single-run result without loading images or a model."""
+        report = {
+            "summary": self.summary(),
+            "final_metrics_table": self.final_metrics(),
+            "learning_curves": self.plot_learning_curves(),
+            "training_categories": self.plot_category_learning_curves(),
+            "final_test_categories": self.plot_final_metrics(),
+        }
+        if show:
+            from IPython.display import display
+            display(report["summary"])
+            display(report["final_metrics_table"])
+            for key in (
+                "learning_curves", "training_categories", "final_test_categories",
+            ):
+                display(report[key])
+        return report
+
+    def inspect_masks(
+        self, raw_root: str | Path, *, split: str = "test", device: str = "auto",
+        tta: str = "none", object_consistency: bool = True,
+        threshold: float | None = None, case_count: int = 3,
+        case_ids: Sequence[str] | None = None, random_seed: int = 0,
+        object_discovery_dilation_px: int = 8, show: bool = True,
+    ) -> dict:
+        """Infer and display masks for only a small requested set of cases."""
+        rows = self.evaluate_split(
+            raw_root, split=split, device=device, tta=tta,
+            object_consistency=object_consistency, threshold=threshold,
+            object_discovery_dilation_px=object_discovery_dilation_px,
+            maximum_cases=case_count, case_ids=case_ids, random_seed=random_seed,
+        )
+        figure = self.plot_representative_cases()
+        report = {"cases": rows, "masks": figure}
+        if show:
+            from IPython.display import display
+            display(rows)
+            display(figure)
+        return report
+
+    @torch.inference_mode()
+    def evaluate_split(
+        self, raw_root: str | Path, *, split: str = "test", device: str = "auto",
+        tta: str = "none", object_consistency: bool = True,
+        threshold: float | None = None,
+        object_discovery_dilation_px: int = 8,
+        maximum_cases: int | None = None, case_ids: Sequence[str] | None = None,
+        random_seed: int = 0,
+    ) -> list[dict]:
+        if split not in {"training", "validation", "test"}:
+            raise ValueError("split must be training, validation, or test")
+        recorded = tuple(self.metadata.get(f"{split}_case_ids", ()))
+        if not recorded:
+            raise ValueError(f"run metadata contains no {split}_case_ids")
+        if case_ids is not None:
+            unknown = set(case_ids) - set(recorded)
+            if unknown:
+                raise ValueError(f"case IDs are not in the recorded {split} split: {sorted(unknown)}")
+            selected = tuple(dict.fromkeys(case_ids))
+        elif maximum_cases is not None and maximum_cases < len(recorded):
+            if maximum_cases <= 0:
+                return []
+            rng = np.random.default_rng(random_seed)
+            selected = tuple(rng.choice(recorded, size=maximum_cases, replace=False).tolist())
+        else:
+            selected = recorded
+        self._dataset = InMemoryNativeFundusDataset(raw_root, case_ids=selected)
+        checkpoint = torch.load(self.run_directory / "best.pt", map_location="cpu", weights_only=False)
+        self.class_names = tuple(checkpoint["configuration"]["class_names"])
+        model = self._build_model(len(self.class_names))
+        model.load_state_dict(checkpoint["model"], strict=False)
+        calibrated = checkpoint.get("class_thresholds", {})
+        resolved_thresholds = (
+            float(threshold) if threshold is not None else {
+                index: calibrated.get(name, .5)
+                for index, name in enumerate(self.class_names)
+            }
+        )
+        tool_indices = tuple(
+            self.class_names.index(name) for name in ("forceps", "endoilluminator", "cannula")
+            if name in self.class_names
+        )
+        engine = SegmentationInferenceEngine(
+            model, device=device, roi_size=(512, 512), overlap=.5,
+            window_batch_size=4, tta=tta, thresholds=resolved_thresholds,
+            exclusive_class_indices=tool_indices,
+            object_discovery_dilation_px=object_discovery_dilation_px,
+        )
+        self._model, self._device = model, engine.device
+        wanted = set(selected)
+        indices = [i for i, case_id in enumerate(self._dataset.case_ids) if case_id in wanted]
+        if not indices:
+            raise ValueError(f"none of the run's {split} cases exist below raw_root")
+        rows, self._predictions = [], {}
+        for index in indices:
+            sample = self._dataset[index]
+            prediction = engine.predict(sample["input"], object_consistency=object_consistency)
+            self._predictions[sample["case_id"]] = prediction
+            target = sample["target"] >= .5
+            intersection = np.logical_and(prediction.mask, target).sum(axis=(1, 2))
+            denominator = prediction.mask.sum(axis=(1, 2)) + target.sum(axis=(1, 2))
+            dice = np.where(denominator > 0, 2 * intersection / np.maximum(denominator, 1), 1.)
+            present = target.sum(axis=(1, 2)) > 0
+            rows.append({
+                "case_id": sample["case_id"], "index": index,
+                "dice_by_class": dict(zip(self.class_names, dice.tolist(), strict=True)),
+                "mean_dice": float(dice.mean()),
+                "mean_present_dice": float(dice[present].mean()) if present.any() else float(dice.mean()),
+                "vessel_dice": float(dice[self.class_names.index("vessels")]),
+                "tta": tta, "object_consistency": prediction.object_consistency,
+            })
+        self.case_results = sorted(rows, key=lambda row: row["case_id"])
+        return self.case_results
 
     def _read_json(self, name: str) -> dict:
         path = self.run_directory / name
         if not path.is_file():
             raise FileNotFoundError(f"missing training run file: {path}")
         return json.loads(path.read_text(encoding="utf-8"))
+
+    def _build_model(self, classes: int):
+        model_class = {
+            "standard": FundusConvNeXtUNet,
+            "high_resolution": FundusHighResolutionConvNeXtUNet,
+            "nnunet_v2_faithful": FundusNNUNetV2,
+            "nnunet_modern": FundusNNUNetV2,
+            "nnunet_modern_vessel_rest": FundusNNUNetV2VesselRest,
+            "nnunet_modern_class_refine": FundusNNUNetV2ClassRefine,
+        }.get(self.metadata.get("model_variant", "standard"), FundusConvNeXtUNet)
+        return model_class(classes, pretrained=False)
 
     def summary(self) -> dict:
         return {
@@ -64,6 +237,39 @@ class FundusTrainingRunAnalyzer:
             "class_names": self.class_names,
             "test_metrics": None if self.test is None else self.test.get("metrics"),
         }
+
+    def final_metrics(self) -> dict[str, float]:
+        """Flatten the already-recorded held-out metrics without inference."""
+        metrics = {} if self.test is None else self.test.get("metrics", {})
+        result = {
+            "selection_score": metrics.get("selection_score"),
+            "mean_dice": metrics.get("mean_dice"),
+            "hard_mean_dice": metrics.get("hard_mean_dice"),
+            "vessel_cldice": metrics.get("vessel_cldice"),
+            "tool_mean_dice": metrics.get("tool_mean_dice"),
+            "runtime_seconds": metrics.get("runtime_seconds"),
+        }
+        for name, value in metrics.get("dice_by_class", {}).items():
+            result[f"soft_dice/{name}"] = value
+        for name, value in metrics.get("hard_dice_by_class", {}).items():
+            result[f"hard_dice/{name}"] = value
+        return {name: value for name, value in result.items() if value is not None}
+
+    def plot_final_metrics(self, *, hard: bool = True, figsize=(11, 5)):
+        """Plot stored test Dice by class; this never loads the dataset."""
+        metrics = {} if self.test is None else self.test.get("metrics", {})
+        key = "hard_dice_by_class" if hard else "dice_by_class"
+        values = metrics.get(key) or metrics.get("dice_by_class", {})
+        if not values:
+            raise ValueError("run contains no stored per-class test Dice")
+        figure, axis = plt.subplots(figsize=figsize)
+        names, scores = tuple(values), tuple(values.values())
+        bars = axis.bar(names, scores)
+        axis.bar_label(bars, fmt="%.3f", padding=3)
+        axis.set(title=f"Stored test {'hard' if hard else 'soft'} Dice", ylabel="Dice", ylim=(0, 1))
+        axis.tick_params(axis="x", rotation=25)
+        figure.tight_layout()
+        return figure
 
     def plot_learning_curves(self, *, figsize=(15, 10)):
         if not self.history:
@@ -89,6 +295,26 @@ class FundusTrainingRunAnalyzer:
         figure.tight_layout()
         return figure
 
+    def plot_category_learning_curves(self, *, figsize=(15, 6)):
+        """Show stored train/validation per-class Dice across epochs."""
+        if not self.history:
+            raise ValueError("run has no epoch history")
+        epochs = np.asarray([row["epoch"] for row in self.history])
+        figure, axes = plt.subplots(1, 2, figsize=figsize, sharey=True)
+        for axis, split in zip(axes, ("train", "validation"), strict=True):
+            for name in self.class_names:
+                axis.plot(
+                    epochs,
+                    [row.get(split, {}).get("dice_by_class", {}).get(name, np.nan)
+                     for row in self.history],
+                    label=name,
+                )
+            axis.set(title=f"{split.title()} soft Dice by class", xlabel="Epoch", ylim=(0, 1))
+            axis.grid(alpha=.2); axis.legend(fontsize=8, ncol=2)
+        axes[0].set_ylabel("Dice")
+        figure.tight_layout()
+        return figure
+
     @torch.inference_mode()
     def evaluate_test_cases(
         self, raw_root: str | Path, *, device: str = "auto", batch_size: int = 4,
@@ -102,7 +328,7 @@ class FundusTrainingRunAnalyzer:
         if checkpoint_names != self._dataset.class_names:
             raise ValueError(f"checkpoint/data classes differ: {checkpoint_names} != {self._dataset.class_names}")
         self.class_names = checkpoint_names
-        self._model = FundusConvNeXtUNet(len(self.class_names), pretrained=False)
+        self._model = self._build_model(len(self.class_names))
         self._model.load_state_dict(checkpoint["model"], strict=False)
         self._model.eval().to(self._device)
         wanted = set(self.metadata.get("test_case_ids", ()))
@@ -172,7 +398,7 @@ class FundusTrainingRunAnalyzer:
                 f"{self._dataset.class_names}"
             )
         self.class_names = checkpoint_names
-        self._model = FundusConvNeXtUNet(len(self.class_names), pretrained=False)
+        self._model = self._build_model(len(self.class_names))
         self._model.load_state_dict(checkpoint["model"], strict=False)
         self._model.eval().to(self._device)
         wanted = set(self.metadata.get(f"{split}_case_ids", ()))
@@ -256,15 +482,26 @@ class FundusTrainingRunAnalyzer:
     @torch.inference_mode()
     def plot_representative_cases(
         self, *, score: str = "mean_present_dice", threshold: float = .5,
-        figsize=(18, 13),
+        figsize=None,
     ):
-        selected = self.representative_cases(score=score)
-        figure, axes = plt.subplots(3, 4, figsize=figsize)
+        results = self._require_case_results()
+        if len(results) == 3:
+            selected = self.representative_cases(score=score)
+        else:
+            selected = {f"sample {index + 1}": row for index, row in enumerate(results)}
+        columns = 4
+        figsize = figsize or (4.5 * columns, 4.2 * len(selected))
+        figure, axes = plt.subplots(len(selected), columns, figsize=figsize, squeeze=False)
         for row_index, (quality, result) in enumerate(selected.items()):
             sample = self._dataset[result["index"]]
-            source = torch.from_numpy(sample["input"])[None].to(self._device)
-            probability = torch.sigmoid(self._model(source))[0].cpu().numpy()
-            prediction = probability >= threshold
+            stored = self._predictions.get(sample["case_id"])
+            if stored is None:
+                source = torch.from_numpy(sample["input"])[None].to(self._device)
+                probability = torch.sigmoid(self._model(source))[0].cpu().numpy()
+                prediction = probability >= threshold
+            else:
+                probability = stored.probability
+                prediction = stored.mask
             image = np.moveaxis(sample["input"], 0, -1)
             truth = sample["target"] >= .5
             truth_color = self._color_mask(truth)

@@ -13,9 +13,12 @@ from .datasets import (
 )
 from .losses import MultilabelSegmentationLoss
 from .tool_consistency import ToolObjectConsistencyPostprocessor
+from .segmentation_inference import SegmentationInferenceEngine, SegmentationPrediction
+from .augmentation_analysis import TrainingAugmentationAnalyzer
 from .inference import OCTSegmentationInferenceEngine, OCTSegmentationInferenceResult
 from .monitoring import TrainingRunMonitor
 from .run_analysis import FundusTrainingRunAnalyzer
+from .run_comparison import FundusTrainingRunComparator
 from .oct_run_analysis import OCTTrainingRunAnalyzer
 from .sampling import presence_balanced_sampler
 from .splits import grouped_scenario_split, grouped_scenario_train_validation_test_split
@@ -30,11 +33,14 @@ __all__ = [
     "InMemoryNativeOCTProjectionDataset",
     "InMemoryOCTProjectionDataset", "MultilabelSegmentationLoss",
     "ToolObjectConsistencyPostprocessor",
+    "SegmentationInferenceEngine", "SegmentationPrediction",
+    "TrainingAugmentationAnalyzer",
     "OCTAugmentationConfiguration", "OCTSegmentationAugmentation", "apply_projection_mode",
     "RawMicroscopeAnnotation", "RawMicroscopeAnnotationReader",
     "OCTSegmentationDataset", "OCTTargetVisualizer",
     "OCTTarget", "OCTTargetGenerator", "OCTTargetStore", "SegmentationTrainer",
     "TrainerConfiguration", "TrainingRunMonitor", "FundusTrainingRunAnalyzer",
+    "FundusTrainingRunComparator",
     "presence_balanced_sampler",
     "OCTTrainingRunAnalyzer",
     "OCTSegmentationInferenceEngine",

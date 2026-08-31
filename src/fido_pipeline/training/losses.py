@@ -32,6 +32,7 @@ class MultilabelSegmentationLoss(nn.Module):
         bce_weight: float = 1.0,
         dice_weight: float = 1.0,
         vessel_cldice_weight: float = 0.1,
+        vessel_boundary_weight: float = 0.0,
         vessel_index: int = 0,
         skeleton_iterations: int = 10,
         topk_fraction: float = 0.15,
@@ -41,13 +42,15 @@ class MultilabelSegmentationLoss(nn.Module):
         tool_union_dice_weight: float = 0.25,
         tool_separation_weight: float = 0.1,
         tool_separation_radius: int = 2,
-        deep_supervision_weights: tuple[float, ...] = (1.0, 0.5, 0.25),
+        deep_supervision_weights: tuple[float, ...] = (1.0, 0.25, 0.0),
+        auxiliary_cldice: bool = False,
     ) -> None:
         super().__init__()
         self.register_buffer("class_weights", torch.tensor(class_weights, dtype=torch.float32))
         self.bce_weight = float(bce_weight)
         self.dice_weight = float(dice_weight)
         self.cldice_weight = float(vessel_cldice_weight)
+        self.boundary_weight = float(vessel_boundary_weight)
         self.vessel_index = int(vessel_index)
         self.skeleton_iterations = int(skeleton_iterations)
         if not 0 < topk_fraction <= 1:
@@ -68,27 +71,35 @@ class MultilabelSegmentationLoss(nn.Module):
         if self.tool_separation_radius < 0:
             raise ValueError("tool separation radius cannot be negative")
         self.deep_supervision_weights = tuple(map(float, deep_supervision_weights))
+        self.auxiliary_cldice = bool(auxiliary_cldice)
 
     def forward(self, logits, target, valid=None):
         if isinstance(logits, (tuple, list)):
             if len(logits) > len(self.deep_supervision_weights):
                 raise ValueError("not enough deep-supervision weights for model outputs")
             outputs = []
-            for output in logits:
-                outputs.append(self._single(output, target, valid))
-            weights = logits[0].new_tensor(
-                self.deep_supervision_weights[:len(outputs)]
-            )
-            weights = weights / weights.sum().clamp_min(1e-8)
-            total = sum(weight * item[0] for weight, item in zip(weights, outputs))
-            metrics = dict(outputs[0][1])
+            for index, (output, weight) in enumerate(zip(
+                logits, self.deep_supervision_weights, strict=False,
+            )):
+                if weight > 0:
+                    outputs.append((
+                        float(weight),
+                        self._single(
+                            output, target, valid,
+                            include_cldice=index == 0 or self.auxiliary_cldice,
+                        ),
+                    ))
+            if not outputs:
+                raise ValueError("at least one deep-supervision output needs positive weight")
+            total = sum(weight * item[0] for weight, item in outputs)
+            metrics = dict(outputs[0][1][1])
             metrics["loss"] = total.detach()
             metrics["deep_supervision_loss"] = total.detach()
-            metrics["primary_loss"] = outputs[0][0].detach()
+            metrics["primary_loss"] = outputs[0][1][0].detach()
             return total, metrics
         return self._single(logits, target, valid)
 
-    def _single(self, logits, target, valid=None):
+    def _single(self, logits, target, valid=None, *, include_cldice=True):
         if logits.shape != target.shape:
             raise ValueError(f"logits and target differ: {logits.shape} != {target.shape}")
         mask = torch.ones_like(target[:, :1]) if valid is None else valid
@@ -131,7 +142,7 @@ class MultilabelSegmentationLoss(nn.Module):
         dice_per_class = (2 * intersection + 1) / (denominator + 1)
         dice_loss = ((1 - dice_per_class) * self.class_weights.to(logits)).sum() / self.class_weights.sum()
         cldice_loss = logits.new_tensor(0.0)
-        if self.cldice_weight:
+        if self.cldice_weight and include_cldice:
             predicted_vessel = probability[:, self.vessel_index:self.vessel_index + 1]
             true_vessel = truth[:, self.vessel_index:self.vessel_index + 1]
             predicted_skeleton = _soft_skeleton(predicted_vessel, self.skeleton_iterations)
@@ -139,6 +150,15 @@ class MultilabelSegmentationLoss(nn.Module):
             precision = (predicted_skeleton * true_vessel).sum() / predicted_skeleton.sum().clamp_min(1e-6)
             sensitivity = (true_skeleton * predicted_vessel).sum() / true_skeleton.sum().clamp_min(1e-6)
             cldice_loss = 1 - (2 * precision * sensitivity) / (precision + sensitivity).clamp_min(1e-6)
+        boundary_loss = logits.new_tensor(0.0)
+        if self.boundary_weight and include_cldice:
+            predicted_vessel = probability[:, self.vessel_index:self.vessel_index + 1]
+            true_vessel = truth[:, self.vessel_index:self.vessel_index + 1]
+            predicted_boundary = self._boundary_strength(predicted_vessel)
+            true_boundary = self._boundary_strength(true_vessel)
+            boundary_intersection = (predicted_boundary * true_boundary).sum()
+            boundary_denominator = predicted_boundary.sum() + true_boundary.sum()
+            boundary_loss = 1 - (2 * boundary_intersection + 1) / (boundary_denominator + 1)
         tool_identity_loss = logits.new_tensor(0.0)
         tool_union_dice_loss = logits.new_tensor(0.0)
         tool_separation_loss = logits.new_tensor(0.0)
@@ -185,6 +205,7 @@ class MultilabelSegmentationLoss(nn.Module):
         total = (
             self.bce_weight * bce + self.dice_weight * dice_loss
             + self.cldice_weight * cldice_loss
+            + self.boundary_weight * boundary_loss
             + self.tool_identity_weight * tool_identity_loss
             + self.tool_union_dice_weight * tool_union_dice_loss
             + self.tool_separation_weight * tool_separation_loss
@@ -193,8 +214,15 @@ class MultilabelSegmentationLoss(nn.Module):
             "loss": total.detach(), "bce": bce.detach(),
             "full_bce": full_bce.detach(), "topk_bce": topk_bce.detach(),
             "dice_loss": dice_loss.detach(),
-            "cldice_loss": cldice_loss.detach(), "dice_per_class": dice_per_class.detach(),
+            "cldice_loss": cldice_loss.detach(), "boundary_loss": boundary_loss.detach(),
+            "dice_per_class": dice_per_class.detach(),
             "tool_identity_loss": tool_identity_loss.detach(),
             "tool_union_dice_loss": tool_union_dice_loss.detach(),
             "tool_separation_loss": tool_separation_loss.detach(),
         }
+
+    @staticmethod
+    def _boundary_strength(mask):
+        dilated = functional.max_pool2d(mask, 3, stride=1, padding=1)
+        eroded = -functional.max_pool2d(-mask, 3, stride=1, padding=1)
+        return (dilated - eroded).clamp(0, 1)

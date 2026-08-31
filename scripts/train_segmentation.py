@@ -4,22 +4,25 @@
 from __future__ import annotations
 
 import argparse
+import random
 from pathlib import Path
 
+import numpy as np
 import torch
 from torch.utils.data import DataLoader, Subset
 
 from fido_pipeline.training import (
     FundusSegmentationDataset, InMemoryNativeOCTProjectionDataset,
     InMemoryOCTProjectionDataset, MultilabelSegmentationLoss,
-    OCTSegmentationDataset, OCTSegmentationAugmentation, SegmentationTrainer,
+    OCTAugmentationConfiguration, OCTSegmentationDataset,
+    OCTSegmentationAugmentation, SegmentationTrainer,
     TrainerConfiguration, grouped_scenario_split,
     grouped_scenario_train_validation_test_split,
     presence_balanced_sampler,
 )
 from fido_pipeline.training.models import (
-    FundusConvNeXtUNet, OCTEnfaceConvNeXtUNet, OCTHybridConvNeXtUNet,
-    OCTProjectionConvNeXtUNet,
+    FundusConvNeXtUNet, FundusHighResolutionConvNeXtUNet, FundusNNUNetV2,
+    OCTEnfaceConvNeXtUNet, OCTHybridConvNeXtUNet, OCTProjectionConvNeXtUNet,
 )
 
 
@@ -40,6 +43,7 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--device", default="auto")
+    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-pretrained", action="store_true")
     parser.add_argument("--no-augmentation", action="store_true")
     parser.add_argument("--encoder-learning-rate", type=float, default=1e-4)
@@ -47,9 +51,27 @@ def main() -> None:
     parser.add_argument("--early-stopping-patience", type=int, default=20)
     parser.add_argument("--scheduler-patience", type=int, default=4)
     parser.add_argument("--scheduler-factor", type=float, default=.5)
+    parser.add_argument("--optimizer", choices=("adamw", "sgd_nesterov"), default="adamw")
+    parser.add_argument("--scheduler", choices=("plateau", "poly", "cosine"), default="plateau")
+    parser.add_argument("--warmup-epochs", type=int, default=0)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--no-ema", action="store_true")
+    parser.add_argument(
+        "--enface-model-variant", choices=("standard", "high_resolution", "nnunet_v2"),
+        default="standard",
+    )
+    parser.add_argument(
+        "--augmentation-shape", type=int, nargs=2, default=(128, 512),
+        metavar=("HEIGHT", "WIDTH"),
+    )
     parser.add_argument("--uniform-sampling", action="store_true")
     parser.add_argument("--maximum-sampling-weight", type=float, default=5.0)
     args = parser.parse_args()
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
     if args.model == "fundus":
         dataset = FundusSegmentationDataset(args.raw)
         model = FundusConvNeXtUNet(5, pretrained=not args.no_pretrained)
@@ -65,7 +87,12 @@ def main() -> None:
         class_names = getattr(dataset, "class_names", (
             "vessels", "ilm", "forceps", "endoilluminator", "cannula",
         ))
-        model = OCTEnfaceConvNeXtUNet(len(class_names), pretrained=not args.no_pretrained)
+        model_class = {
+            "standard": OCTEnfaceConvNeXtUNet,
+            "high_resolution": FundusHighResolutionConvNeXtUNet,
+            "nnunet_v2": FundusNNUNetV2,
+        }[args.enface_model_variant]
+        model = model_class(len(class_names), pretrained=not args.no_pretrained)
     else:
         dataset = OCTSegmentationDataset(args.raw, args.oct_targets)
         model_type = OCTHybridConvNeXtUNet if args.model == "oct_hybrid" else OCTProjectionConvNeXtUNet
@@ -103,8 +130,14 @@ def main() -> None:
     vessel_name = "label_3" if native and "label_3" in class_names else "vessels"
     vessel_index = class_names.index(vessel_name)
     class_weights = tuple(1.0 for _ in class_names) if native else (3, .25, 1, .5, .5)
+    deep_supervision_weights = {
+        "standard": (1., .5, .25),
+        "high_resolution": (1., .5, .25, .125, .0625),
+        "nnunet_v2": (8 / 15, 4 / 15, 2 / 15, 1 / 15, 0.),
+    }[args.enface_model_variant] if args.model in ("oct_enface", "oct_native_enface") else (1., .25, 0.)
     loss = MultilabelSegmentationLoss(
         class_weights=class_weights, vessel_index=vessel_index, topk_fraction=.15,
+        deep_supervision_weights=deep_supervision_weights,
     )
     oct_enface = args.model in ("oct_enface", "oct_native_enface")
     trainer = SegmentationTrainer(
@@ -116,6 +149,10 @@ def main() -> None:
             early_stopping_patience=args.early_stopping_patience,
             scheduler_patience=args.scheduler_patience,
             scheduler_factor=args.scheduler_factor,
+            optimizer=args.optimizer, scheduler=args.scheduler,
+            warmup_epochs=args.warmup_epochs, weight_decay=args.weight_decay,
+            use_ema=not args.no_ema,
+            scheduler_monitor="validation_loss",
             class_names=class_names,
             vessel_class_name=vessel_name,
             tool_class_names=(
@@ -125,7 +162,12 @@ def main() -> None:
         ),
         args.output,
         augmentation=(
-            OCTSegmentationAugmentation()
+            OCTSegmentationAugmentation(OCTAugmentationConfiguration(
+                output_shape=tuple(args.augmentation_shape),
+                # Native OCT labels include rigid surgical instruments. A
+                # global elastic warp would bend those tools unrealistically.
+                elastic_probability=0.,
+            ))
             if oct_enface and not args.no_augmentation else None
         ),
         validation_projection_modes=(
@@ -134,7 +176,11 @@ def main() -> None:
         ),
         run_metadata={
             "command": "train_segmentation.py",
+            "seed": args.seed,
             "model": args.model,
+            "enface_model_variant": args.enface_model_variant if oct_enface else None,
+            "augmentation_shape": list(args.augmentation_shape) if oct_enface else None,
+            "deep_supervision_weights": list(deep_supervision_weights),
             "raw_root": str(args.raw.resolve()),
             "target_root": str(args.oct_targets.resolve()) if args.model != "fundus" else None,
             "dataset_cases": len(dataset),

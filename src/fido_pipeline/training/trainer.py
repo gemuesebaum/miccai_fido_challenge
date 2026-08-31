@@ -22,6 +22,10 @@ class TrainerConfiguration:
     encoder_learning_rate: float = 1e-4
     head_learning_rate: float = 5e-4
     weight_decay: float = 1e-4
+    optimizer: str = "adamw"
+    scheduler: str = "plateau"
+    warmup_epochs: int = 0
+    polynomial_power: float = 0.9
     freeze_encoder_epochs: int = 0
     gradient_clip_norm: float = 1.0
     input_shape: tuple[int, int] = (512, 512)
@@ -34,9 +38,11 @@ class TrainerConfiguration:
     early_stopping_min_delta: float = 1e-4
     scheduler_patience: int = 4
     scheduler_factor: float = 0.5
+    scheduler_monitor: str = "selection_score"
     minimum_learning_rate: float = 1e-6
     hard_dice_threshold: float = 0.5
     ema_decay: float = 0.999
+    use_ema: bool = True
     calibrate_validation_thresholds: bool = True
     save_latest_checkpoint: bool = False
     sliding_window_roi_size: tuple[int, int] | None = None
@@ -61,12 +67,12 @@ class SegmentationTrainer:
             else "cpu" if configuration.device == "auto" else configuration.device
         )
         self.model.to(self.device); self.loss.to(self.device)
-        self.ema_model = torch.optim.swa_utils.AveragedModel(
-            self.model,
-            multi_avg_fn=torch.optim.swa_utils.get_ema_multi_avg_fn(
-                configuration.ema_decay
-            ),
-            use_buffers=True,
+        self.ema_model = (
+            torch.optim.swa_utils.AveragedModel(
+                self.model,
+                multi_avg_fn=torch.optim.swa_utils.get_ema_multi_avg_fn(configuration.ema_decay),
+                use_buffers=True,
+            ) if configuration.use_ema else None
         )
         self.augmentation = None if augmentation is None else augmentation.to(self.device)
         self.validation_projection_modes = tuple(validation_projection_modes)
@@ -76,15 +82,42 @@ class SegmentationTrainer:
         for name, parameter in model.named_parameters():
             (encoder_parameters if "segmenter.features" in name or name.startswith("features") else head_parameters).append(parameter)
         self.encoder_parameters = encoder_parameters
-        self.optimizer = torch.optim.AdamW([
+        parameter_groups = [
             {"params": encoder_parameters, "lr": configuration.encoder_learning_rate},
             {"params": head_parameters, "lr": configuration.head_learning_rate},
-        ], weight_decay=configuration.weight_decay)
-        self.scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-            self.optimizer, mode="max", factor=configuration.scheduler_factor,
-            patience=configuration.scheduler_patience,
-            min_lr=configuration.minimum_learning_rate,
-        )
+        ]
+        if configuration.optimizer == "adamw":
+            self.optimizer = torch.optim.AdamW(parameter_groups, weight_decay=configuration.weight_decay)
+        elif configuration.optimizer == "sgd_nesterov":
+            self.optimizer = torch.optim.SGD(
+                parameter_groups, momentum=.99, nesterov=True,
+                weight_decay=configuration.weight_decay,
+            )
+        else:
+            raise ValueError("optimizer must be adamw or sgd_nesterov")
+        if configuration.scheduler_monitor not in {"selection_score", "validation_loss"}:
+            raise ValueError("scheduler_monitor must be selection_score or validation_loss")
+        scheduler_mode = "min" if configuration.scheduler_monitor == "validation_loss" else "max"
+        if configuration.scheduler == "plateau":
+            self.scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+                self.optimizer, mode=scheduler_mode, factor=configuration.scheduler_factor,
+                patience=configuration.scheduler_patience,
+                min_lr=configuration.minimum_learning_rate,
+            )
+        elif configuration.scheduler in {"poly", "cosine"}:
+            warmup = configuration.warmup_epochs
+            epochs = configuration.epochs
+            def schedule(epoch):
+                if warmup and epoch < warmup:
+                    return max(1e-3, (epoch + 1) / warmup)
+                progress = (epoch - warmup) / max(1, epochs - warmup - 1)
+                progress = min(max(progress, 0.), 1.)
+                if configuration.scheduler == "poly":
+                    return max(1e-3, (1 - progress) ** configuration.polynomial_power)
+                return max(1e-3, .5 * (1 + np.cos(np.pi * progress)))
+            self.scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer, schedule)
+        else:
+            raise ValueError("scheduler must be plateau, poly, or cosine")
         self.scaler = torch.amp.GradScaler("cuda", enabled=self.device.type == "cuda")
         self.monitor = TrainingRunMonitor(self.output, {
             **dict(run_metadata or {}),
@@ -114,10 +147,12 @@ class SegmentationTrainer:
                     validation_loader, training=False,
                     projection_mode=self.validation_projection_modes[0],
                 )
-                validation_ema = self._epoch(
-                    validation_loader, training=False,
-                    projection_mode=self.validation_projection_modes[0],
-                    model=self.ema_model,
+                validation_ema = (
+                    self._epoch(
+                        validation_loader, training=False,
+                        projection_mode=self.validation_projection_modes[0],
+                        model=self.ema_model,
+                    ) if self.ema_model is not None else validation
                 )
                 validation_modes = {self.validation_projection_modes[0]: validation}
                 for mode in self.validation_projection_modes[1:]:
@@ -138,7 +173,14 @@ class SegmentationTrainer:
                 selected_variant = "ema" if ema_score > standard_score else "standard"
                 selected_validation = validation_ema if selected_variant == "ema" else validation
                 score = max(standard_score, ema_score)
-                self.scheduler.step(score)
+                scheduler_value = (
+                    float(validation["loss"])
+                    if self.configuration.scheduler_monitor == "validation_loss" else score
+                )
+                if self.configuration.scheduler == "plateau":
+                    self.scheduler.step(scheduler_value)
+                else:
+                    self.scheduler.step()
                 improved = score > best + self.configuration.early_stopping_min_delta
                 if improved:
                     best, stale_epochs = score, 0
@@ -283,7 +325,8 @@ class SegmentationTrainer:
                 self.scaler.unscale_(self.optimizer)
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.configuration.gradient_clip_norm)
                 self.scaler.step(self.optimizer); self.scaler.update()
-                self.ema_model.update_parameters(self.model)
+                if self.ema_model is not None:
+                    self.ema_model.update_parameters(self.model)
             for name, value in metrics.items():
                 array = value.float().cpu().numpy()
                 totals.setdefault(name, []).append(array)
@@ -443,7 +486,9 @@ class SegmentationTrainer:
             payload.update({
                 "optimizer": self.optimizer.state_dict(),
                 "scheduler": self.scheduler.state_dict(),
-                "ema_model": self.ema_model.module.state_dict(),
+                "ema_model": (
+                    None if self.ema_model is None else self.ema_model.module.state_dict()
+                ),
                 "history": history,
             })
         self._atomic_torch_save(payload, self.output / name)

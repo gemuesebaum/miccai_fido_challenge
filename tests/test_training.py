@@ -10,6 +10,8 @@ from fido_pipeline.training import (
     OCTSegmentationInferenceEngine, TrainingRunMonitor, apply_projection_mode,
     SegmentationTrainer, TrainerConfiguration, presence_balanced_sampler,
     ToolObjectConsistencyPostprocessor,
+    SegmentationInferenceEngine,
+    TrainingAugmentationAnalyzer,
     grouped_scenario_split, grouped_scenario_train_validation_test_split,
 )
 from test_fido_dataset import build_case
@@ -365,3 +367,75 @@ def test_tool_object_consistency_assigns_one_identity_per_component():
     )(probability)
     active_tool_classes = (result[2:5].reshape(3, -1).max(axis=1) > 0).sum()
     assert active_tool_classes == 1
+
+
+def test_tool_object_consistency_dilation_links_fragments_without_growing_mask():
+    probability = np.zeros((5, 24, 24), np.float32)
+    probability[2, 8:12, 3:7] = .9
+    probability[3, 8:12, 12:16] = .8
+    original_union = probability[2:5].max(axis=0) >= .5
+    result = ToolObjectConsistencyPostprocessor(
+        (2, 3, 4), minimum_component_pixels=1,
+        discovery_dilation_radius_px=3,
+    )(probability)
+    result_union = result[2:5].max(axis=0) >= .5
+    assert np.array_equal(result_union, original_union)
+    assert result[2, original_union].min() >= .5
+    assert not result[3].any()
+
+
+def test_shared_inference_exposes_raw_tta_and_object_consistent_outputs():
+    torch = pytest.importorskip("torch")
+    model = torch.nn.Conv2d(3, 5, 1)
+    with torch.no_grad():
+        model.weight.zero_(); model.bias.fill_(-8)
+        model.bias[2] = 3; model.bias[3] = 2
+    engine = SegmentationInferenceEngine(
+        model, device="cpu", tta="flip4", exclusive_class_indices=(2, 3, 4),
+        minimum_component_pixels=1,
+    )
+    result = engine.predict(np.zeros((3, 12, 12), np.float32))
+    assert result.raw_probability.shape == (5, 12, 12)
+    assert result.tta == "flip4"
+    assert result.object_consistency
+    assert result.mask[2].all()
+    assert not result.mask[3].any()
+
+
+def test_vessel_only_elastic_never_deforms_tool_patches():
+    torch = pytest.importorskip("torch")
+    from fido_pipeline.training.datasets import VesselOnlyElasticd
+    sample = {
+        "input": torch.rand(3, 32, 32),
+        "target": torch.zeros(5, 32, 32),
+        "valid": torch.ones(1, 32, 32),
+    }
+    sample["target"][2, 10:20, 10:20] = 1
+    transform = VesselOnlyElasticd(probability=1., magnitude_range=(8., 8.))
+    result = transform(sample)
+    assert torch.equal(result["input"], sample["input"])
+    assert torch.equal(result["target"], sample["target"])
+
+
+def test_augmentation_analyzer_case_selection_is_reproducible():
+    analyzer = object.__new__(TrainingAugmentationAnalyzer)
+    analyzer.seed = 17
+    analyzer.case_ids = tuple(f"case_{index}" for index in range(10))
+    first = analyzer.selected_case_ids(4)
+    second = analyzer.selected_case_ids(4)
+    assert first == second
+    assert analyzer.selected_case_ids(indices=(2, 7)) == ("case_2", "case_7")
+    assert analyzer.selected_case_ids(case_ids=("case_4",)) == ("case_4",)
+
+
+def test_high_resolution_convnext_produces_native_logits_and_auxiliaries():
+    torch = pytest.importorskip("torch")
+    from fido_pipeline.training.models import FundusHighResolutionConvNeXtUNet
+    model = FundusHighResolutionConvNeXtUNet(5, pretrained=False)
+    source = torch.rand(1, 3, 128, 128)
+    model.train()
+    outputs = model(source)
+    assert len(outputs) == 5
+    assert all(output.shape == (1, 5, 128, 128) for output in outputs)
+    model.eval()
+    assert model(source).shape == (1, 5, 128, 128)

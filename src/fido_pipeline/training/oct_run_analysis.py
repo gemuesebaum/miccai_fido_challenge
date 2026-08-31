@@ -14,6 +14,7 @@ from torch.nn import functional as F
 from .augmentation import apply_projection_mode
 from .datasets import InMemoryNativeOCTProjectionDataset
 from .models import OCTEnfaceConvNeXtUNet
+from .segmentation_inference import SegmentationInferenceEngine
 
 
 class OCTTrainingRunAnalyzer:
@@ -51,6 +52,33 @@ class OCTTrainingRunAnalyzer:
         self._model = None
         self._device = None
         self._probabilities: dict[str, np.ndarray] = {}
+        self._prediction_objects: dict[str, object] = {}
+
+    def analyze(
+        self, raw_root: str | Path, *, split: str = "test", device: str = "auto",
+        tta: str = "none", threshold: float | Mapping[str, float] | None = None,
+        input_mode: str = "all", exclusive_class_indices: tuple[int, ...] = (),
+        object_discovery_dilation_px: int = 8,
+        show: bool = True,
+    ) -> dict:
+        rows = self.evaluate_split(
+            raw_root, split=split, device=device, threshold=threshold,
+            input_mode=input_mode, tta=tta,
+            exclusive_class_indices=exclusive_class_indices,
+            object_discovery_dilation_px=object_discovery_dilation_px,
+        )
+        report = {
+            "summary": self.summary(), "cases": rows,
+            "learning_curves": self.plot_learning_curves(),
+            "distribution": self.plot_case_distributions(),
+            "representative_cases": self.plot_representative_cases(),
+        }
+        if show:
+            from IPython.display import display
+            display(report["summary"])
+            for name in ("learning_curves", "distribution", "representative_cases"):
+                display(report[name])
+        return report
 
     def _read_json(self, name: str) -> dict:
         path = self.run_directory / name
@@ -138,7 +166,9 @@ class OCTTrainingRunAnalyzer:
     def evaluate_split(
         self, raw_root: str | Path, *, split: str = "test", device: str = "auto",
         batch_size: int = 4, threshold: float | Mapping[str, float] | None = .5,
-        input_mode: str = "all", progress=None,
+        input_mode: str = "all", progress=None, tta: str = "none",
+        exclusive_class_indices: tuple[int, ...] = (),
+        object_discovery_dilation_px: int = 8,
     ) -> list[dict]:
         if split not in {"training", "validation", "test"}:
             raise ValueError("split must be training, validation, or test")
@@ -181,6 +211,14 @@ class OCTTrainingRunAnalyzer:
         )
         results = []
         self._probabilities.clear()
+        threshold_mapping = {index: value for index, value in enumerate(thresholds)}
+        engine = SegmentationInferenceEngine(
+            self._model, device=str(self._device), roi_size=None, tta=tta,
+            thresholds=threshold_mapping,
+            exclusive_class_indices=exclusive_class_indices,
+            object_discovery_dilation_px=object_discovery_dilation_px,
+        )
+        self._prediction_objects.clear()
         for start in range(0, len(self._dataset), batch_size):
             samples = [
                 self._dataset[index]
@@ -189,10 +227,14 @@ class OCTTrainingRunAnalyzer:
             source = torch.from_numpy(np.stack([item["input"] for item in samples])).to(self._device)
             source = F.interpolate(source, size=shape, mode="bilinear", align_corners=False)
             source = apply_projection_mode(source, input_mode)
-            probability = torch.sigmoid(self._model(source)).cpu().numpy()
+            prediction_objects = [
+                engine.predict(item, object_consistency=bool(exclusive_class_indices))
+                for item in source
+            ]
+            probability = np.stack([item.probability for item in prediction_objects])
             target = torch.from_numpy(np.stack([item["target"] for item in samples]))
             target = F.interpolate(target, size=shape, mode="bilinear", align_corners=False).numpy() >= .5
-            prediction = probability >= thresholds[None, :, None, None]
+            prediction = np.stack([item.mask for item in prediction_objects])
             for offset, sample in enumerate(samples):
                 intersection = np.logical_and(prediction[offset], target[offset]).sum(axis=(1, 2))
                 denominator = prediction[offset].sum(axis=(1, 2)) + target[offset].sum(axis=(1, 2))
@@ -201,6 +243,7 @@ class OCTTrainingRunAnalyzer:
                 )
                 present = target[offset].sum(axis=(1, 2)) > 0
                 self._probabilities[sample["case_id"]] = probability[offset]
+                self._prediction_objects[sample["case_id"]] = prediction_objects[offset]
                 results.append({
                     "case_id": sample["case_id"], "index": start + offset,
                     "dice_by_class": dict(zip(checkpoint_names, dice.tolist(), strict=True)),

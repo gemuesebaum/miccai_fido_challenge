@@ -8,6 +8,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import torch
 from PIL import Image
 
 from fido_pipeline.data import FidoDataset, SegmentedFidoDataset
@@ -15,6 +16,123 @@ from fido_pipeline.enface import ProjectionGenerator, ProjectionSpec
 
 from .targets import OCTTargetStore
 from .annotations import RawMicroscopeAnnotationReader
+
+
+class VesselOnlyElasticd:
+    """Apply MONAI elasticity only when a crop contains no surgical tool."""
+
+    def __init__(
+        self, *, tool_indices: tuple[int, ...] = (2, 3, 4), probability: float = .30,
+        magnitude_range: tuple[float, float] = (4., 8.),
+    ) -> None:
+        from monai.transforms import Rand2DElasticd
+        self.tool_indices = tuple(tool_indices)
+        self.elastic = Rand2DElasticd(
+            keys=("input", "target", "valid"), prob=probability,
+            spacing=(32, 32), magnitude_range=magnitude_range,
+            rotate_range=(0.,), scale_range=(0., 0.),
+            mode=("bilinear", "nearest", "nearest"),
+            padding_mode="border",
+        )
+
+    def __call__(self, data):
+        target = data["target"]
+        if any(bool((target[index] >= .5).any()) for index in self.tool_indices):
+            return data
+        return self.elastic(data)
+
+
+class FundusPhotometricd:
+    """Camera-oriented RGB augmentation with named strength profiles."""
+
+    PROFILES = {
+        "hard": dict(
+            intensity=(.6, .30), gamma=(.5, .55, 1.70), gaussian=(.3, .04),
+            speckle=(.25, .08), color=(.35, .20), saturation=(.3, .65, 1.35),
+            illumination=(.35, .30),
+        ),
+        "nnunet_v2": dict(
+            intensity=(.15, .25), gamma=(.30, .7, 1.5), gaussian=(.30, .20),
+            speckle=(0., 0.), color=(0., 0.), saturation=(0., 1., 1.),
+            illumination=(0., 0.),
+        ),
+    }
+
+    def __init__(self, profile: str = "hard") -> None:
+        if profile not in self.PROFILES:
+            raise ValueError(f"unknown fundus augmentation profile: {profile}")
+        self.profile = profile
+        self.parameters = self.PROFILES[profile]
+
+    def __call__(self, data):
+        result = dict(data)
+        image = torch.as_tensor(result["input"]).float()
+        cfg = self.parameters
+        probability, amount = cfg["intensity"]
+        if self._draw(probability):
+            image = image * self._uniform(1 - amount, 1 + amount)
+        probability, low, high = cfg["gamma"]
+        if self._draw(probability):
+            image = image.clamp(1e-5, 1).pow(self._uniform(low, high))
+        probability, maximum = cfg["color"]
+        if self._draw(probability):
+            gains = torch.empty((image.shape[0], 1, 1)).uniform_(1 - maximum, 1 + maximum)
+            image = image * gains.to(image)
+        probability, low, high = cfg["saturation"]
+        if self._draw(probability) and image.shape[0] == 3:
+            gray = image.mean(dim=0, keepdim=True)
+            image = gray + (image - gray) * self._uniform(low, high)
+        probability, maximum = cfg["illumination"]
+        if self._draw(probability):
+            height, width = image.shape[-2:]
+            yy, xx = torch.meshgrid(
+                torch.linspace(-1, 1, height), torch.linspace(-1, 1, width), indexing="ij",
+            )
+            angle = self._uniform(0, 2 * np.pi)
+            gradient = torch.cos(torch.tensor(angle)) * xx + torch.sin(torch.tensor(angle)) * yy
+            radial = (xx.square() + yy.square()).clamp(0, 1)
+            field = 1 + self._uniform(-maximum, maximum) * gradient
+            field *= 1 - self._uniform(0, maximum) * radial
+            image = image * field.to(image)[None]
+        probability, maximum = cfg["gaussian"]
+        if self._draw(probability):
+            image = image + torch.randn_like(image) * self._uniform(0, maximum)
+        probability, maximum = cfg["speckle"]
+        if self._draw(probability):
+            image = image + image * torch.randn_like(image) * self._uniform(0, maximum)
+        result["input"] = image.clamp(0, 1)
+        return result
+
+    @staticmethod
+    def _draw(probability):
+        return bool(torch.rand(()) < probability)
+
+    @staticmethod
+    def _uniform(low, high):
+        return float(torch.empty(()).uniform_(low, high))
+
+
+class NNUNetV2LowResolutiond:
+    """nnU-Net's occasional downsample/upsample resolution simulation."""
+
+    def __init__(self, probability: float = .25) -> None:
+        self.probability = float(probability)
+
+    def __call__(self, data):
+        if torch.rand(()) >= self.probability:
+            return data
+        result = dict(data)
+        image = torch.as_tensor(result["input"]).float()
+        scale = float(torch.empty(()).uniform_(.5, 1.))
+        shape = image.shape[-2:]
+        reduced = torch.nn.functional.interpolate(
+            image[None], scale_factor=scale, mode="bilinear", align_corners=False,
+            recompute_scale_factor=True,
+        )
+        result["input"] = torch.nn.functional.interpolate(
+            reduced, size=shape, mode="bilinear", align_corners=False,
+        )[0]
+        return result
 
 
 def _resize_channels(array: np.ndarray, shape: tuple[int, int], interpolation: int) -> np.ndarray:
@@ -174,12 +292,14 @@ class MONAIFundusPatchDataset(Sequence):
         patch_shape: tuple[int, int] = (512, 512),
         samples_per_case: int = 1,
         augment: bool = True,
+        augmentation_profile: str = "hard",
+        sampling_regime: str = "weighted",
     ) -> None:
         try:
             from monai.transforms import (
-                Compose, EnsureTyped, Rand2DElasticd, RandAdjustContrastd,
+                Compose, EnsureTyped,
                 RandAffined, RandFlipd, RandWeightedCropd,
-                RandGaussianNoised, RandGaussianSmoothd, RandScaleIntensityd,
+                RandGaussianSmoothd,
             )
         except ModuleNotFoundError as error:
             raise ModuleNotFoundError(
@@ -188,38 +308,53 @@ class MONAIFundusPatchDataset(Sequence):
         self.dataset = dataset
         self.indices = tuple(map(int, indices))
         self.samples_per_case = int(samples_per_case)
+        self.sampling_regime = sampling_regime
+        self.categories = ("tool", "major_vessel", "thin_vessel", "context")
         if not self.indices or self.samples_per_case < 1:
             raise ValueError("indices must be non-empty and samples_per_case positive")
+        if sampling_regime not in {"weighted", "structured"}:
+            raise ValueError("sampling_regime must be weighted or structured")
         keys = ("input", "target", "valid")
-        transforms = [
-            EnsureTyped(keys=(*keys, "sampling_weight"), dtype=None, track_meta=False),
-            RandWeightedCropd(
-                keys=keys, w_key="sampling_weight", spatial_size=patch_shape,
-                num_samples=1,
-            ),
-        ]
-        if augment:
-            transforms.extend([
-            RandFlipd(keys=keys, prob=.5, spatial_axis=0),
-            RandFlipd(keys=keys, prob=.5, spatial_axis=1),
-            RandAffined(
-                keys=keys, prob=.85,
-                rotate_range=(np.pi,), scale_range=(.18, .18),
-                translate_range=(40, 40), mode=("bilinear", "nearest", "nearest"),
-                padding_mode="reflection",
-            ),
-            Rand2DElasticd(
-                keys=keys, prob=.25, spacing=(32, 32), magnitude_range=(1., 5.),
-                rotate_range=(0.,), scale_range=(0., 0.),
-                mode=("bilinear", "nearest", "nearest"), padding_mode="reflection",
-            ),
-            RandScaleIntensityd(keys=("input",), factors=.25, prob=.5),
-            RandAdjustContrastd(keys=("input",), prob=.4, gamma=(.65, 1.5)),
-            RandGaussianNoised(keys=("input",), prob=.25, mean=0., std=.03),
-            RandGaussianSmoothd(keys=("input",), prob=.15,
-                                sigma_x=(.25, 1.25), sigma_y=(.25, 1.25)),
-            ])
-        self.transform = Compose(transforms)
+        def make_transform(elastic_probability=.30, elastic_magnitude=(4., 8.)):
+            transforms = [
+                EnsureTyped(keys=(*keys, "sampling_weight"), dtype=None, track_meta=False),
+                RandWeightedCropd(
+                    keys=keys, w_key="sampling_weight", spatial_size=patch_shape,
+                    num_samples=1,
+                ),
+            ]
+            if augment:
+                faithful = augmentation_profile == "nnunet_v2"
+                transforms.extend([
+                    RandFlipd(keys=keys, prob=.5, spatial_axis=0),
+                    RandFlipd(keys=keys, prob=.5, spatial_axis=1),
+                    RandAffined(
+                        keys=keys, prob=1. if faithful else .85,
+                        rotate_range=(np.pi if faithful else np.deg2rad(30.),),
+                        scale_range=(((-.3, .8), (-.3, .8)) if faithful else (.15, .15)),
+                        translate_range=((0, 0) if faithful else (40, 40)),
+                        mode=("bilinear", "nearest", "nearest"),
+                        padding_mode="border",
+                    ),
+                    *([] if faithful else [VesselOnlyElasticd(
+                        tool_indices=(2, 3, 4), probability=elastic_probability,
+                        magnitude_range=elastic_magnitude,
+                    )]),
+                    FundusPhotometricd(augmentation_profile),
+                    *([NNUNetV2LowResolutiond(.25)] if faithful else []),
+                    RandGaussianSmoothd(
+                        keys=("input",),
+                        prob={"hard": .15, "nnunet_v2": .3}[augmentation_profile],
+                        sigma_x=(.25, 1.), sigma_y=(.25, 1.),
+                    ),
+                ])
+            return Compose(transforms)
+        self.transforms = {
+            "weighted": make_transform(), "tool": make_transform(0.),
+            "major_vessel": make_transform(.30, (4., 8.)),
+            "thin_vessel": make_transform(.60, (8., 14.)),
+            "context": make_transform(.20, (4., 8.)),
+        }
 
     def __len__(self) -> int:
         return len(self.indices) * self.samples_per_case
@@ -227,11 +362,11 @@ class MONAIFundusPatchDataset(Sequence):
     def __getitem__(self, index: int) -> dict:
         sample = self.dataset[self.indices[index % len(self.indices)]]
         target = sample["target"]
-        sampling_weight = np.full((1, *target.shape[-2:]), .05, dtype=np.float32)
-        sampling_weight[0] += 4. * target[0]
-        sampling_weight[0] += 1. * target[1]
-        sampling_weight[0] += 3. * np.max(target[2:], axis=0)
-        transformed = self.transform({
+        category = "weighted"
+        if self.sampling_regime == "structured":
+            category = self.categories[(index // len(self.indices)) % len(self.categories)]
+        sampling_weight = self._sampling_weight(target, category)
+        transformed = self.transforms[category]({
             "input": sample["input"], "target": target,
             "valid": sample["valid"], "sampling_weight": sampling_weight,
         })[0]
@@ -240,7 +375,33 @@ class MONAIFundusPatchDataset(Sequence):
             "target": transformed["target"].float().clamp(0, 1),
             "valid": (transformed["valid"] >= .5).float(),
             "case_id": sample["case_id"], "scenario": sample["scenario"],
+            "crop_category": category,
         }
+
+    @staticmethod
+    def _sampling_weight(target, category):
+        shape = target.shape[-2:]
+        if category == "weighted":
+            weight = np.full(shape, .05, dtype=np.float32)
+            weight += 4. * target[0] + target[1] + 3. * np.max(target[2:], axis=0)
+            return weight[None]
+        vessel = (target[0] >= .5).astype(np.uint8)
+        tools = np.max(target[2:], axis=0) >= .5
+        if category == "tool":
+            focus = tools
+        elif category in {"thin_vessel", "major_vessel"} and vessel.any():
+            distance = cv2.distanceTransform(vessel, cv2.DIST_L2, 5)
+            ridge = distance >= (cv2.dilate(distance, np.ones((3, 3), np.uint8)) - 1e-4)
+            focus = ridge & (distance <= 3. if category == "thin_vessel" else distance >= 5.)
+            if not focus.any():
+                focus = vessel.astype(bool)
+        else:
+            focus = np.ones(shape, dtype=bool)
+        if not focus.any():
+            focus = vessel.astype(bool) if vessel.any() else np.ones(shape, dtype=bool)
+        # A tiny non-zero fallback keeps MONAI valid while making the requested
+        # category overwhelmingly likely to determine the crop centre.
+        return (np.full(shape, 1e-6, np.float32) + focus.astype(np.float32))[None]
 
 
 class OCTSegmentationDataset(Sequence):
