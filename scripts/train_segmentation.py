@@ -12,18 +12,19 @@ import torch
 from torch.utils.data import DataLoader, Subset
 
 from fido_pipeline.training import (
-    FundusSegmentationDataset, InMemoryNativeOCTProjectionDataset,
+    InMemoryNativeFundusDataset, InMemoryNativeOCTProjectionDataset,
     InMemoryOCTProjectionDataset, MultilabelSegmentationLoss,
     OCTAugmentationConfiguration, OCTSegmentationDataset,
     OCTSegmentationAugmentation, SegmentationTrainer,
-    TrainerConfiguration, grouped_scenario_split,
+    TrainerConfiguration, SHARED_GEOMETRY, grouped_scenario_split,
     grouped_scenario_train_validation_test_split,
-    presence_balanced_sampler,
+    presence_balanced_sampler, TargetSubsetDataset,
 )
 from fido_pipeline.training.models import (
     FundusConvNeXtUNet, FundusHighResolutionConvNeXtUNet, FundusNNUNetV2,
     OCTEnfaceConvNeXtUNet, OCTHybridConvNeXtUNet, OCTProjectionConvNeXtUNet,
 )
+from fido_pipeline.training.datasets import OCT_PROJECTION_PRESETS, oct_projection_preset
 
 
 def main() -> None:
@@ -34,6 +35,14 @@ def main() -> None:
         )
     )
     parser.add_argument("--raw", type=Path, default=Path("data/raw"))
+    parser.add_argument(
+        "--fundus-mask-cache", type=Path,
+        default=Path("data/processed/semantic_masks_v1/fundus_masks.npz"),
+    )
+    parser.add_argument(
+        "--oct-mask-cache", type=Path,
+        default=Path("data/processed/semantic_masks_v1/oct_masks.npz"),
+    )
     parser.add_argument("--labels", type=Path, default=Path("data/fido_data"))
     parser.add_argument("--oct-targets", type=Path, default=Path("data/training/oct_targets"))
     parser.add_argument("--output", type=Path, required=True)
@@ -66,6 +75,16 @@ def main() -> None:
     )
     parser.add_argument("--uniform-sampling", action="store_true")
     parser.add_argument("--maximum-sampling-weight", type=float, default=5.0)
+    parser.add_argument("--vessel-cldice-weight", type=float, default=0.1)
+    parser.add_argument("--photometric-identity-probability", type=float, default=.15)
+    parser.add_argument(
+        "--segmentation-task", choices=("all", "tools", "vessels"), default="all",
+        help="Train all channels or a task-specific OCT model.",
+    )
+    parser.add_argument(
+        "--projection-preset", choices=tuple(OCT_PROJECTION_PRESETS),
+        default="std_mean_p10",
+    )
     args = parser.parse_args()
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -73,20 +92,37 @@ def main() -> None:
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
     if args.model == "fundus":
-        dataset = FundusSegmentationDataset(args.raw)
-        model = FundusConvNeXtUNet(5, pretrained=not args.no_pretrained)
+        if not args.fundus_mask_cache.is_file():
+            raise FileNotFoundError(f"required semantic mask cache not found: {args.fundus_mask_cache}")
+        dataset = InMemoryNativeFundusDataset(
+            args.raw, semantic_mask_cache=args.fundus_mask_cache,
+        )
+        model = FundusConvNeXtUNet(len(dataset.class_names), pretrained=not args.no_pretrained)
     elif args.model in ("oct_enface", "oct_native_enface"):
         def progress(index, total, case_id):
             if index % 50 == 0 or index == total:
                 print(f"[RAM cache] {index}/{total} last={case_id}", flush=True)
+        if args.model == "oct_native_enface" and not args.oct_mask_cache.is_file():
+            raise FileNotFoundError(f"required semantic mask cache not found: {args.oct_mask_cache}")
         dataset = (
-            InMemoryNativeOCTProjectionDataset(args.raw, progress=progress)
+            InMemoryNativeOCTProjectionDataset(
+                args.raw, projection_specs=oct_projection_preset(args.projection_preset),
+                semantic_mask_cache=args.oct_mask_cache, progress=progress,
+            )
             if args.model == "oct_native_enface"
             else InMemoryOCTProjectionDataset(args.raw, args.oct_targets, progress=progress)
         )
         class_names = getattr(dataset, "class_names", (
             "vessels", "ilm", "forceps", "endoilluminator", "cannula",
         ))
+        task_classes = {
+            "all": tuple(class_names),
+            "tools": tuple(name for name in class_names if name != "vessels"),
+            "vessels": ("vessels",),
+        }[args.segmentation_task]
+        if args.segmentation_task != "all":
+            dataset = TargetSubsetDataset(dataset, task_classes)
+            class_names = dataset.class_names
         model_class = {
             "standard": OCTEnfaceConvNeXtUNet,
             "high_resolution": FundusHighResolutionConvNeXtUNet,
@@ -128,7 +164,8 @@ def main() -> None:
     )))
     native = args.model == "oct_native_enface"
     vessel_name = "label_3" if native and "label_3" in class_names else "vessels"
-    vessel_index = class_names.index(vessel_name)
+    has_vessels = vessel_name in class_names
+    vessel_index = class_names.index(vessel_name) if has_vessels else 0
     class_weights = tuple(1.0 for _ in class_names) if native else (3, .25, 1, .5, .5)
     deep_supervision_weights = {
         "standard": (1., .5, .25),
@@ -137,6 +174,7 @@ def main() -> None:
     }[args.enface_model_variant] if args.model in ("oct_enface", "oct_native_enface") else (1., .25, 0.)
     loss = MultilabelSegmentationLoss(
         class_weights=class_weights, vessel_index=vessel_index, topk_fraction=.15,
+        vessel_cldice_weight=args.vessel_cldice_weight if has_vessels else 0.,
         deep_supervision_weights=deep_supervision_weights,
     )
     oct_enface = args.model in ("oct_enface", "oct_native_enface")
@@ -144,6 +182,10 @@ def main() -> None:
         model, loss,
         TrainerConfiguration(
             epochs=args.epochs, device=args.device,
+            input_shape=(
+                tuple(args.augmentation_shape) if oct_enface else (512, 512)
+            ),
+            input_channel_names=(tuple(dataset.projection_names) if oct_enface else None),
             encoder_learning_rate=args.encoder_learning_rate,
             head_learning_rate=args.head_learning_rate,
             early_stopping_patience=args.early_stopping_patience,
@@ -154,9 +196,9 @@ def main() -> None:
             use_ema=not args.no_ema,
             scheduler_monitor="validation_loss",
             class_names=class_names,
-            vessel_class_name=vessel_name,
+            vessel_class_name=vessel_name if has_vessels else None,
             tool_class_names=(
-                tuple(name for name in ("label_12",) if name in class_names)
+                tuple(name for name in ("forceps", "endoilluminator", "cannula") if name in class_names)
                 if native else ("forceps", "endoilluminator", "cannula")
             ),
         ),
@@ -164,9 +206,17 @@ def main() -> None:
         augmentation=(
             OCTSegmentationAugmentation(OCTAugmentationConfiguration(
                 output_shape=tuple(args.augmentation_shape),
-                # Native OCT labels include rigid surgical instruments. A
-                # global elastic warp would bend those tools unrealistically.
-                elastic_probability=0.,
+                # Nonlinear geometry is valid for vessel-only learning, but
+                # prohibited when rigid tools or the ILM are targets.
+                elastic_probability=(
+                    SHARED_GEOMETRY.vessel_elastic_probability
+                    if args.segmentation_task == "vessels" else 0.
+                ),
+                maximum_elastic_displacement_px=(
+                    SHARED_GEOMETRY.vessel_maximum_displacement_px_at_512
+                    if args.segmentation_task == "vessels" else 0.
+                ),
+                photometric_identity_probability=args.photometric_identity_probability,
             ))
             if oct_enface and not args.no_augmentation else None
         ),
@@ -178,10 +228,17 @@ def main() -> None:
             "command": "train_segmentation.py",
             "seed": args.seed,
             "model": args.model,
+            "segmentation_task": args.segmentation_task,
             "enface_model_variant": args.enface_model_variant if oct_enface else None,
             "augmentation_shape": list(args.augmentation_shape) if oct_enface else None,
             "deep_supervision_weights": list(deep_supervision_weights),
+            "projection_preset": args.projection_preset if oct_enface else None,
+            "vessel_cldice_weight": args.vessel_cldice_weight,
             "raw_root": str(args.raw.resolve()),
+            "semantic_mask_cache": (
+                str(args.fundus_mask_cache.resolve()) if args.model == "fundus"
+                else str(args.oct_mask_cache.resolve()) if native else None
+            ),
             "target_root": str(args.oct_targets.resolve()) if args.model != "fundus" else None,
             "dataset_cases": len(dataset),
             "training_cases": len(train_indices),

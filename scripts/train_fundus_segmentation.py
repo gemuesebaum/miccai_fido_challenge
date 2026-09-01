@@ -14,7 +14,8 @@ from torch.utils.data import DataLoader, Subset
 from fido_pipeline.training import (
     InMemoryNativeFundusDataset, MONAIFundusPatchDataset,
     MultilabelSegmentationLoss, SegmentationTrainer, TrainerConfiguration,
-    grouped_scenario_train_validation_test_split,
+    TargetSubsetDataset, grouped_scenario_train_validation_test_split,
+    SHARED_GEOMETRY,
 )
 from fido_pipeline.training.models import (
     FundusConvNeXtUNet, FundusHighResolutionConvNeXtUNet,
@@ -26,9 +27,15 @@ from fido_pipeline.training.models import (
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--raw", type=Path, default=Path("data/raw"))
+    parser.add_argument(
+        "--mask-cache", type=Path,
+        default=Path("data/processed/semantic_masks_v1/fundus_masks.npz"),
+        help="Precomputed canonical fundus semantic targets (required).",
+    )
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--validation-scenarios", nargs="+", required=True)
-    parser.add_argument("--test-scenarios", nargs="+", required=True)
+    parser.add_argument("--validation-scenarios", nargs="+")
+    parser.add_argument("--test-scenarios", nargs="+")
+    parser.add_argument("--train-all", action="store_true")
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--workers", type=int, default=8)
@@ -57,8 +64,14 @@ def main() -> None:
     )
     parser.add_argument("--vessel-cldice-weight", type=float, default=0.1)
     parser.add_argument("--vessel-boundary-weight", type=float, default=0.0)
-    parser.add_argument("--sampling-regime", choices=("weighted", "structured"), default="weighted")
+    parser.add_argument("--segmentation-task", choices=("all", "tools", "vessels"), default="all")
+    parser.add_argument("--spatial-strategy", choices=("sliding", "full"), default="sliding")
+    parser.add_argument(
+        "--sampling-regime", choices=("random", "weighted", "structured"),
+        default="weighted",
+    )
     parser.add_argument("--augmentation-profile", choices=("hard", "nnunet_v2"), default="hard")
+    parser.add_argument("--photometric-identity-probability", type=float, default=.15)
     parser.add_argument(
         "--model-variant",
         choices=(
@@ -80,34 +93,67 @@ def main() -> None:
         if index % 50 == 0 or index == total:
             print(f"[CF RAM cache] {index}/{total} last={case_id}", flush=True)
 
-    dataset = InMemoryNativeFundusDataset(args.raw, progress=progress)
-    train_indices, validation_indices, test_indices = (
-        grouped_scenario_train_validation_test_split(
-            dataset.case_ids,
-            validation_scenarios=args.validation_scenarios,
-            test_scenarios=args.test_scenarios,
+    if not args.mask_cache.is_file():
+        raise FileNotFoundError(
+            f"required fundus semantic mask cache not found: {args.mask_cache}. "
+            "Run scripts/prepare_semantic_mask_cache.py first."
         )
+    complete_dataset = InMemoryNativeFundusDataset(
+        args.raw, semantic_mask_cache=args.mask_cache, progress=progress,
     )
+    task_classes = {
+        "all": complete_dataset.class_names,
+        "tools": ("ilm", "forceps", "endoilluminator", "cannula"),
+        "vessels": ("vessels",),
+    }[args.segmentation_task]
+    dataset = (
+        complete_dataset if args.segmentation_task == "all"
+        else TargetSubsetDataset(complete_dataset, task_classes)
+    )
+    if args.train_all:
+        train_indices = list(range(len(dataset)))
+        validation_indices, test_indices = [], []
+    else:
+        if not args.validation_scenarios or not args.test_scenarios:
+            parser.error("validation and test scenarios are required unless --train-all is used")
+        train_indices, validation_indices, test_indices = (
+            grouped_scenario_train_validation_test_split(
+                dataset.case_ids,
+                validation_scenarios=args.validation_scenarios,
+                test_scenarios=args.test_scenarios,
+            )
+        )
     loader_settings = dict(
         batch_size=args.batch_size, num_workers=args.workers, pin_memory=True,
         persistent_workers=args.workers > 0,
     )
     sampler = None
+    effective_spatial_strategy = (
+        "full" if args.segmentation_task == "tools" else args.spatial_strategy
+    )
+    training_shape = (
+        tuple(dataset[0]["input"].shape[-2:])
+        if effective_spatial_strategy == "full" else (512, 512)
+    )
     training_dataset = MONAIFundusPatchDataset(
-        dataset, train_indices, patch_shape=(512, 512),
+        dataset, train_indices, patch_shape=training_shape,
         samples_per_case=args.samples_per_case,
         augment=not args.no_augmentation,
         augmentation_profile=args.augmentation_profile,
         sampling_regime=args.sampling_regime,
+        photometric_identity_probability=args.photometric_identity_probability,
+        preserve_full_frame=args.segmentation_task == "tools",
     )
     train_loader = DataLoader(
         training_dataset, shuffle=True, **loader_settings,
     )
-    validation_loader = DataLoader(
-        Subset(dataset, validation_indices), shuffle=False, **loader_settings,
+    validation_loader = (
+        DataLoader(Subset(dataset, validation_indices), shuffle=False, **loader_settings)
+        if validation_indices else None
     )
-    test_loader = DataLoader(
-        Subset(dataset, test_indices), shuffle=False, **loader_settings,
+    test_loader = (
+        DataLoader(Subset(dataset, test_indices), shuffle=False, **loader_settings)
+        if test_indices else None
     )
     model_class = {
         "standard": FundusConvNeXtUNet,
@@ -117,18 +163,21 @@ def main() -> None:
         "nnunet_modern_vessel_rest": FundusNNUNetV2VesselRest,
         "nnunet_modern_class_refine": FundusNNUNetV2ClassRefine,
     }[args.model_variant]
-    model = model_class(
-        len(dataset.class_names), pretrained=not args.no_pretrained,
-    )
+    model = model_class(len(dataset.class_names), pretrained=not args.no_pretrained)
     deep_supervision_weights = (
         (8 / 15, 4 / 15, 2 / 15, 1 / 15, 0.)
         if args.model_variant.startswith("nnunet")
         else ((1., .5, .25, .125, .0625) if args.model_variant != "standard" else (1., .5, .25))
     )
+    canonical_weights = dict(zip(
+        complete_dataset.class_names, tuple(args.class_weights), strict=True,
+    ))
+    selected_weights = tuple(canonical_weights[name] for name in dataset.class_names)
+    has_vessels = "vessels" in dataset.class_names
     loss = MultilabelSegmentationLoss(
-        class_weights=tuple(args.class_weights),
-        vessel_index=dataset.class_names.index("vessels"),
-        vessel_cldice_weight=args.vessel_cldice_weight,
+        class_weights=selected_weights,
+        vessel_index=dataset.class_names.index("vessels") if has_vessels else 0,
+        vessel_cldice_weight=args.vessel_cldice_weight if has_vessels else 0.,
         vessel_boundary_weight=args.vessel_boundary_weight,
         topk_bce_mix=0.,
         tool_indices=(),
@@ -147,11 +196,14 @@ def main() -> None:
             optimizer=args.optimizer, scheduler=args.scheduler,
             warmup_epochs=args.warmup_epochs, weight_decay=args.weight_decay,
             use_ema=not args.no_ema,
+            calibrate_validation_thresholds=not args.train_all,
             scheduler_monitor="validation_loss",
             class_names=dataset.class_names,
-            vessel_class_name="vessels",
+            vessel_class_name="vessels" if has_vessels else None,
             tool_class_names=("forceps", "endoilluminator", "cannula"),
-            sliding_window_roi_size=(512, 512),
+            sliding_window_roi_size=(
+                (512, 512) if effective_spatial_strategy == "sliding" else None
+            ),
             sliding_window_overlap=.5,
             sliding_window_batch_size=4,
         ),
@@ -161,19 +213,25 @@ def main() -> None:
         run_metadata={
             "command": "train_fundus_segmentation.py",
             "seed": args.seed,
+            "training_mode": "all_data_fixed_epochs" if args.train_all else "development_split",
             "model": (
                 f"fundus_{args.model_variant}"
             ),
             "model_variant": args.model_variant,
+            "segmentation_task": args.segmentation_task,
+            "spatial_strategy": effective_spatial_strategy,
+            "preserve_full_frame": args.segmentation_task == "tools",
+            "training_shape": list(training_shape),
             "loss_configuration": {
                 "bce": "full", "dice_weight": 1.,
-                "class_weights": list(args.class_weights),
-                "vessel_cldice_weight": args.vessel_cldice_weight,
+                "class_weights": list(selected_weights),
+                "vessel_cldice_weight": args.vessel_cldice_weight if has_vessels else 0.,
                 "vessel_boundary_weight": args.vessel_boundary_weight,
                 "deep_supervision_weights": list(deep_supervision_weights),
                 "auxiliary_cldice": False,
             },
             "raw_root": str(args.raw.resolve()),
+            "semantic_mask_cache": str(args.mask_cache.resolve()),
             "dataset_cases": len(dataset),
             "training_cases": len(train_indices),
             "validation_cases": len(validation_indices),
@@ -189,7 +247,9 @@ def main() -> None:
             "sampling": args.sampling_regime,
             "samples_per_case": args.samples_per_case,
             "monai_patch_configuration": {
-                "patch_shape": [512, 512],
+                "patch_shape": list(training_shape),
+                "crop_enabled": args.segmentation_task != "tools",
+                "full_frame_preserved": args.segmentation_task == "tools",
                 "sampling_regime": args.sampling_regime,
                 "structured_categories": (
                     ["tool", "major_vessel", "thin_vessel", "context"]
@@ -200,11 +260,18 @@ def main() -> None:
                 },
                 "augmentation_enabled": not args.no_augmentation,
                 "profile": args.augmentation_profile,
+                "photometric_identity_probability": args.photometric_identity_probability,
                 "elastic": {
-                    "tool_present": "disabled",
-                    "weighted_or_major": {"probability": .30, "magnitude_px": [4., 8.]},
-                    "thin_vessel": {"probability": .60, "magnitude_px": [8., 14.]},
-                    "context": {"probability": .20, "magnitude_px": [4., 8.]},
+                    "enabled_for": "vessel-only training",
+                    "probability": SHARED_GEOMETRY.vessel_elastic_probability,
+                    "maximum_displacement_px_at_512": (
+                        SHARED_GEOMETRY.vessel_maximum_displacement_px_at_512
+                    ),
+                    "control_shape": list(SHARED_GEOMETRY.vessel_elastic_control_shape),
+                    "localized_radius_fraction": list(
+                        SHARED_GEOMETRY.vessel_elastic_radius_fraction_range
+                    ),
+                    "tool_or_ilm_training": "disabled",
                 },
                 "sliding_window_overlap": .5,
                 "sliding_window_blending": "gaussian",
@@ -212,7 +279,10 @@ def main() -> None:
             "maximum_sampling_weight": args.maximum_sampling_weight,
         },
     )
-    trainer.fit(train_loader, validation_loader, test_loader)
+    if args.train_all:
+        trainer.fit_fixed_epochs(train_loader)
+    else:
+        trainer.fit(train_loader, validation_loader, test_loader)
 
 
 if __name__ == "__main__":

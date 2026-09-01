@@ -490,6 +490,7 @@ roma = [
     { name = "tqdm" },
 ]
 training = [
+    { name = "monai" },
     { name = "tensorboard" },
     { name = "torch" },
     { name = "torchvision" },
@@ -512,6 +513,7 @@ requires-dist = [
     { name = "kornia", marker = "extra == 'lightglue'", specifier = ">=0.8,<0.9" },
     { name = "matplotlib", specifier = ">=3.10.9" },
     { name = "matplotlib", marker = "extra == 'notebook'", specifier = ">=3.10,<3.11" },
+    { name = "monai", marker = "extra == 'training'", specifier = ">=1.4,<2" },
     { name = "nbformat", marker = "extra == 'dev'", specifier = ">=5.10" },
     { name = "numpy", specifier = ">=1.26,<3" },
     { name = "opencv-python-headless", specifier = ">=4.11,<4.12" },

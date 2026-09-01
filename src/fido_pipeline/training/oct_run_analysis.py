@@ -12,8 +12,11 @@ import torch
 from torch.nn import functional as F
 
 from .augmentation import apply_projection_mode
-from .datasets import InMemoryNativeOCTProjectionDataset
-from .models import OCTEnfaceConvNeXtUNet
+from .datasets import InMemoryNativeOCTProjectionDataset, oct_projection_preset
+from .models import (
+    FundusHighResolutionConvNeXtUNet, FundusNNUNetV2,
+    OCTEnfaceConvNeXtUNet,
+)
 from .segmentation_inference import SegmentationInferenceEngine
 
 
@@ -191,6 +194,9 @@ class OCTTrainingRunAnalyzer:
                 raise ValueError("native OCT label IDs are missing from run metadata") from error
         self._dataset = InMemoryNativeOCTProjectionDataset(
             raw_root, label_ids=label_ids, case_ids=wanted, progress=progress,
+            projection_specs=oct_projection_preset(
+                self.metadata.get("projection_preset", "std_mean_p10")
+            ),
         )
         if tuple(self._dataset.class_names) != checkpoint_names:
             raise ValueError(
@@ -202,7 +208,17 @@ class OCTTrainingRunAnalyzer:
             else "cpu" if device == "auto" else device
         )
         self._device = torch.device(resolved)
-        self._model = OCTEnfaceConvNeXtUNet(len(checkpoint_names), pretrained=False)
+        model_class = {
+            "standard": OCTEnfaceConvNeXtUNet,
+            "high_resolution": FundusHighResolutionConvNeXtUNet,
+            "nnunet_v2": FundusNNUNetV2,
+        }.get(self.metadata.get("enface_model_variant", "standard"))
+        if model_class is None:
+            raise ValueError(
+                f"unknown OCT en-face model variant: "
+                f"{self.metadata.get('enface_model_variant')}"
+            )
+        self._model = model_class(len(checkpoint_names), pretrained=False)
         self._model.load_state_dict(checkpoint["model"], strict=False)
         self._model.eval().to(self._device)
         shape = tuple(configuration.get("input_shape", (512, 512)))

@@ -1,0 +1,4 @@
+einops>=0.8.1
+opencv-python-headless>=4.11,<4.12
+rich>=14.2
+tqdm>=4.67

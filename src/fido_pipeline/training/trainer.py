@@ -29,6 +29,7 @@ class TrainerConfiguration:
     freeze_encoder_epochs: int = 0
     gradient_clip_norm: float = 1.0
     input_shape: tuple[int, int] = (512, 512)
+    input_channel_names: tuple[str, ...] | None = None
     class_names: tuple[str, ...] = (
         "vessels", "ilm", "forceps", "endoilluminator", "cannula",
     )
@@ -276,6 +277,62 @@ class SegmentationTrainer:
             validation_thresholds=calibrated_thresholds,
         )
         return history
+
+    def fit_fixed_epochs(self, train_loader) -> list[dict]:
+        """Train on all supplied data for a fixed schedule and save final EMA.
+
+        This is the final-model path after hyperparameters and epoch count have
+        already been selected using disjoint development folds. It deliberately
+        performs no validation, threshold calibration, or early stopping.
+        """
+        if self.configuration.scheduler == "plateau":
+            raise ValueError("fixed all-data training requires cosine or poly scheduling")
+        history = []
+        run_started = perf_counter()
+        best_train_score = float("-inf")
+        try:
+            for epoch in range(self.configuration.epochs):
+                frozen = epoch < self.configuration.freeze_encoder_epochs
+                for parameter in self.encoder_parameters:
+                    parameter.requires_grad_(not frozen)
+                train = self._epoch(train_loader, training=True)
+                self.scheduler.step()
+                row = {
+                    "epoch": epoch + 1, "encoder_frozen": frozen,
+                    "train": train, "elapsed_seconds": perf_counter() - run_started,
+                }
+                history.append(row); self.monitor.log_epoch(row)
+                best_train_score = max(best_train_score, float(train["selection_score"]))
+                vessel = train["dice_by_class"].get(
+                    self.configuration.vessel_class_name, float("nan")
+                )
+                learning_rates = [group["lr"] for group in self.optimizer.param_groups]
+                print(
+                    f"Epoch {epoch + 1:03d}/{self.configuration.epochs:03d} | "
+                    f"train loss {train['loss']:.4f} dice {train['mean_dice']:.4f} "
+                    f"vessel {vessel:.4f} | "
+                    f"lr {learning_rates[0]:.1e}/{learning_rates[1]:.1e} | "
+                    f"{row['elapsed_seconds'] / 60:.1f} min total",
+                    flush=True,
+                )
+                (self.output / "history.json").write_text(
+                    json.dumps(history, indent=2) + "\n", encoding="utf-8",
+                )
+            variant = "ema" if self.ema_model is not None else "standard"
+            self._checkpoint("final.pt", self.configuration.epochs - 1, history, model_variant=variant)
+            self.monitor.finish(
+                status="complete", epochs=len(history), best_score=best_train_score,
+            )
+            print(
+                f"Final all-data checkpoint saved: {self.output / 'final.pt'} "
+                f"({variant}, {len(history)} epochs)", flush=True,
+            )
+            return history
+        except Exception:
+            self.monitor.finish(
+                status="failed", epochs=len(history), best_score=best_train_score,
+            )
+            raise
 
     def _epoch(
         self, loader, *, training: bool, projection_mode: str | None = None,

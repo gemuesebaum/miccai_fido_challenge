@@ -16,30 +16,108 @@ from fido_pipeline.enface import ProjectionGenerator, ProjectionSpec
 
 from .targets import OCTTargetStore
 from .annotations import RawMicroscopeAnnotationReader
+from .semantic_mask_cache import SemanticMaskCache
+from .augmentation import SHARED_GEOMETRY
+
+
+OCT_PROJECTION_PRESETS = {
+    "std_mean_p10": (
+        ProjectionSpec("full_std", "std"), ProjectionSpec("full_mean", "mean"),
+        ProjectionSpec("p10_shadow", "percentile", percentile=10, invert=True),
+    ),
+    "mean_std_max": (
+        ProjectionSpec("full_mean", "mean"), ProjectionSpec("full_std", "std"),
+        ProjectionSpec("full_max", "max"),
+    ),
+    "mean_std_slab50_75": (
+        ProjectionSpec("full_mean", "mean"), ProjectionSpec("full_std", "std"),
+        ProjectionSpec("slab_50_75_mean", "mean", .50, .75),
+    ),
+    "std_max_slab50_75": (
+        ProjectionSpec("full_std", "std"), ProjectionSpec("full_max", "max"),
+        ProjectionSpec("slab_50_75_mean", "mean", .50, .75),
+    ),
+}
+
+
+def oct_projection_preset(name: str) -> tuple[ProjectionSpec, ...]:
+    try:
+        return OCT_PROJECTION_PRESETS[name]
+    except KeyError as error:
+        raise ValueError(
+            f"unknown OCT projection preset {name!r}; choose from {tuple(OCT_PROJECTION_PRESETS)}"
+        ) from error
+
+
+def oct_projection_specs_from_names(names: Sequence[str]) -> tuple[ProjectionSpec, ...]:
+    available = {
+        spec.name: spec for preset in OCT_PROJECTION_PRESETS.values() for spec in preset
+    }
+    try:
+        return tuple(available[name] for name in names)
+    except KeyError as error:
+        raise ValueError(f"unknown stored OCT projection channel: {error.args[0]}") from error
 
 
 class VesselOnlyElasticd:
-    """Apply MONAI elasticity only when a crop contains no surgical tool."""
+    """Apply a smooth, spatially localized elastic warp to vessel samples."""
 
     def __init__(
         self, *, tool_indices: tuple[int, ...] = (2, 3, 4), probability: float = .30,
         magnitude_range: tuple[float, float] = (4., 8.),
+        spacing: tuple[int, int] = (64, 64),
+        radius_fraction_range: tuple[float, float] = (.12, .25),
     ) -> None:
-        from monai.transforms import Rand2DElasticd
         self.tool_indices = tuple(tool_indices)
-        self.elastic = Rand2DElasticd(
-            keys=("input", "target", "valid"), prob=probability,
-            spacing=(32, 32), magnitude_range=magnitude_range,
-            rotate_range=(0.,), scale_range=(0., 0.),
-            mode=("bilinear", "nearest", "nearest"),
-            padding_mode="border",
+        self.probability = float(probability)
+        self.magnitude_range = tuple(map(float, magnitude_range))
+        self.control_shape = tuple(
+            max(2, round(512 / max(1, value))) for value in spacing
         )
+        self.radius_fraction_range = tuple(map(float, radius_fraction_range))
 
     def __call__(self, data):
         target = data["target"]
         if any(bool((target[index] >= .5).any()) for index in self.tool_indices):
             return data
-        return self.elastic(data)
+        if torch.rand(()) >= self.probability:
+            return data
+        result = dict(data)
+        image = torch.as_tensor(result["input"]).float()
+        target = torch.as_tensor(result["target"]).float()
+        valid = torch.as_tensor(result["valid"]).float()
+        height, width = image.shape[-2:]
+        dtype, device = image.dtype, image.device
+        coarse = torch.rand((1, 2, *self.control_shape), device=device, dtype=dtype) * 2 - 1
+        displacement = torch.nn.functional.interpolate(
+            coarse, size=(height, width), mode="bicubic", align_corners=False,
+        ).clamp(-1, 1)
+        yy, xx = torch.meshgrid(
+            torch.linspace(-1, 1, height, device=device, dtype=dtype),
+            torch.linspace(-1, 1, width, device=device, dtype=dtype), indexing="ij",
+        )
+        center = torch.rand((2,), device=device, dtype=dtype) * 1.4 - .7
+        radius = 2 * float(torch.empty(()).uniform_(*self.radius_fraction_range))
+        envelope = torch.exp(-(
+            (xx - center[0]).square() + (yy - center[1]).square()
+        ) / (2 * max(radius * radius, 1e-6)))
+        magnitude = float(torch.empty(()).uniform_(*self.magnitude_range))
+        displacement[:, 0] *= envelope * (2 * magnitude / width)
+        displacement[:, 1] *= envelope * (2 * magnitude / height)
+        identity = torch.nn.functional.affine_grid(
+            torch.eye(2, 3, device=device, dtype=dtype)[None],
+            (1, image.shape[0], height, width), align_corners=False,
+        )
+        grid = identity + displacement.permute(0, 2, 3, 1)
+        for key, value, mode in (
+            ("input", image, "bilinear"),
+            ("target", target, "nearest"),
+            ("valid", valid, "nearest"),
+        ):
+            result[key] = torch.nn.functional.grid_sample(
+                value[None], grid, mode=mode, padding_mode="zeros", align_corners=False,
+            )[0]
+        return result
 
 
 class FundusPhotometricd:
@@ -47,12 +125,14 @@ class FundusPhotometricd:
 
     PROFILES = {
         "hard": dict(
-            intensity=(.6, .30), gamma=(.5, .55, 1.70), gaussian=(.3, .04),
-            speckle=(.25, .08), color=(.35, .20), saturation=(.3, .65, 1.35),
-            illumination=(.35, .30),
+            intensity=(.30, .20), contrast=(.30, .8, 1.2),
+            gamma=(.30, .7, 1.5), gaussian=(.20, .03),
+            speckle=(0., 0.), color=(.25, .15), saturation=(.25, .75, 1.25),
+            illumination=(.30, .20),
         ),
         "nnunet_v2": dict(
-            intensity=(.15, .25), gamma=(.30, .7, 1.5), gaussian=(.30, .20),
+            intensity=(.15, .25), contrast=(.15, .75, 1.25),
+            gamma=(.30, .7, 1.5), gaussian=(.30, .20),
             speckle=(0., 0.), color=(0., 0.), saturation=(0., 1., 1.),
             illumination=(0., 0.),
         ),
@@ -71,6 +151,10 @@ class FundusPhotometricd:
         probability, amount = cfg["intensity"]
         if self._draw(probability):
             image = image * self._uniform(1 - amount, 1 + amount)
+        probability, low, high = cfg["contrast"]
+        if self._draw(probability):
+            mean = image.mean(dim=(-2, -1), keepdim=True)
+            image = (image - mean) * self._uniform(low, high) + mean
         probability, low, high = cfg["gamma"]
         if self._draw(probability):
             image = image.clamp(1e-5, 1).pow(self._uniform(low, high))
@@ -133,6 +217,35 @@ class NNUNetV2LowResolutiond:
             reduced, size=shape, mode="bilinear", align_corners=False,
         )[0]
         return result
+
+
+class FundusIntensityAugmentationd:
+    """Apply the complete intensity block or preserve acquisition intensities.
+
+    The single outer draw is intentional: lowering each transform probability
+    independently does not guarantee that the model ever sees an unmodified
+    acquisition distribution.
+    """
+
+    def __init__(self, profile: str, identity_probability: float = .15) -> None:
+        from monai.transforms import Compose, RandGaussianSmoothd
+
+        if not 0 <= identity_probability <= 1:
+            raise ValueError("identity_probability must lie in [0, 1]")
+        self.identity_probability = float(identity_probability)
+        transforms = [FundusPhotometricd(profile)]
+        if profile == "nnunet_v2":
+            transforms.append(NNUNetV2LowResolutiond(.25))
+        transforms.append(RandGaussianSmoothd(
+            keys=("input",), prob={"hard": .15, "nnunet_v2": .3}[profile],
+            sigma_x=(.25, 1.), sigma_y=(.25, 1.),
+        ))
+        self.transforms = Compose(transforms)
+
+    def __call__(self, data):
+        if torch.rand(()) < self.identity_probability:
+            return data
+        return self.transforms(data)
 
 
 def _resize_channels(array: np.ndarray, shape: tuple[int, int], interpolation: int) -> np.ndarray:
@@ -216,39 +329,54 @@ class InMemoryNativeFundusDataset(Sequence):
         self,
         raw_root: str | Path,
         *,
+        semantic_mask_cache: str | Path | None = None,
         cache_shape: tuple[int, int] | None = None,
         case_ids: Sequence[str] | None = None,
         progress: Callable[[int, int, str], None] | None = None,
     ) -> None:
         self.raw = FidoDataset(raw_root)
         self.annotations = RawMicroscopeAnnotationReader()
-        self.class_names = self.annotations.class_names
+        cached = (
+            SemanticMaskCache.load(semantic_mask_cache)
+            if semantic_mask_cache is not None else None
+        )
+        cached_by_id = (
+            {case_id: cached.masks[index] for index, case_id in enumerate(cached.case_ids)}
+            if cached is not None else {}
+        )
+        self.class_names = cached.class_names if cached is not None else self.annotations.class_names
         self.cache_shape = None if cache_shape is None else tuple(map(int, cache_shape))
         if self.cache_shape is not None and min(self.cache_shape) <= 0:
             raise ValueError("cache_shape must be positive")
         selected_case_ids = None if case_ids is None else set(case_ids)
         references = tuple(
             reference for reference in self.raw.references
-            if self.annotations.available(reference)
+            if (
+                reference.case_id in cached_by_id
+                if cached is not None else self.annotations.available(reference)
+            )
             and (selected_case_ids is None or reference.case_id in selected_case_ids)
         )
         if not references:
             raise ValueError("no microscope cases with native annotations were found")
         self._samples: list[CachedFundusSample] = []
         for index, reference in enumerate(references, start=1):
-            annotation = self.annotations.load(reference)
             with Image.open(reference.microscope_path) as source_image:
                 microscope_image = np.asarray(source_image.convert("RGB"), dtype=np.uint8)
+            target_source = (
+                cached_by_id[reference.case_id]
+                if cached is not None else self.annotations.load(reference).probability
+            )
             if self.cache_shape is None:
                 image = microscope_image
-                target = annotation.probability
+                target = target_source
             else:
                 height, width = self.cache_shape
                 image = cv2.resize(
                     microscope_image, (width, height), interpolation=cv2.INTER_AREA,
                 )
                 target = _resize_channels(
-                    annotation.probability, self.cache_shape, cv2.INTER_NEAREST,
+                    target_source, self.cache_shape, cv2.INTER_NEAREST,
                 )
             target = (target >= .5).astype(np.uint8)
             height, width = target.shape[-2:]
@@ -284,6 +412,42 @@ class InMemoryNativeFundusDataset(Sequence):
         )
 
 
+class TargetSubsetDataset(Sequence):
+    """Expose a named subset of segmentation targets without duplicating images."""
+
+    def __init__(self, dataset: Sequence, class_names: Sequence[str]) -> None:
+        available = tuple(dataset.class_names)
+        requested = tuple(map(str, class_names))
+        missing = tuple(name for name in requested if name not in available)
+        if not requested or missing:
+            raise ValueError(f"invalid target subset; missing={missing}, available={available}")
+        self.dataset = dataset
+        self.class_names = requested
+        self.indices = tuple(available.index(name) for name in requested)
+        self.case_ids = dataset.case_ids
+        self.cache_shape = getattr(dataset, "cache_shape", None)
+
+        # Preserve non-target metadata required by modality-specific trainers.
+        # This wrapper changes only target channels; the input representation
+        # and its channel semantics remain those of the wrapped dataset.
+        if hasattr(dataset, "projection_names"):
+            self.projection_names = dataset.projection_names
+        if hasattr(dataset, "label_ids"):
+            self.label_ids = dataset.label_ids
+
+    def __len__(self) -> int:
+        return len(self.dataset)
+
+    def __getitem__(self, index: int) -> dict:
+        sample = dict(self.dataset[index])
+        sample["target"] = sample["target"][list(self.indices)]
+        return sample
+
+    @property
+    def cache_bytes(self) -> int:
+        return self.dataset.cache_bytes
+
+
 class MONAIFundusPatchDataset(Sequence):
     """Class-aware native-resolution fundus patches using MONAI transforms."""
 
@@ -294,66 +458,108 @@ class MONAIFundusPatchDataset(Sequence):
         augment: bool = True,
         augmentation_profile: str = "hard",
         sampling_regime: str = "weighted",
+        photometric_identity_probability: float = .15,
+        preserve_full_frame: bool = False,
+        vessel_elastic_probability: float | None = None,
+        vessel_minimum_displacement_px: float = 0.,
+        vessel_maximum_displacement_px: float | None = None,
     ) -> None:
         try:
             from monai.transforms import (
                 Compose, EnsureTyped,
-                RandAffined, RandFlipd, RandWeightedCropd,
-                RandGaussianSmoothd,
+                RandAffined, RandFlipd, RandSpatialCropd, RandWeightedCropd,
             )
         except ModuleNotFoundError as error:
             raise ModuleNotFoundError(
                 "MONAIFundusPatchDataset requires the project's training extra"
             ) from error
         self.dataset = dataset
+        self.class_names = tuple(dataset.class_names)
+        self.vessel_index = (
+            self.class_names.index("vessels") if "vessels" in self.class_names else None
+        )
+        self.ilm_index = self.class_names.index("ilm") if "ilm" in self.class_names else None
+        self.tool_indices = tuple(
+            self.class_names.index(name)
+            for name in ("forceps", "endoilluminator", "cannula")
+            if name in self.class_names
+        )
         self.indices = tuple(map(int, indices))
         self.samples_per_case = int(samples_per_case)
         self.sampling_regime = sampling_regime
+        self.preserve_full_frame = bool(preserve_full_frame)
         self.categories = ("tool", "major_vessel", "thin_vessel", "context")
         if not self.indices or self.samples_per_case < 1:
             raise ValueError("indices must be non-empty and samples_per_case positive")
-        if sampling_regime not in {"weighted", "structured"}:
-            raise ValueError("sampling_regime must be weighted or structured")
+        if sampling_regime not in {"random", "weighted", "structured"}:
+            raise ValueError("sampling_regime must be random, weighted or structured")
         keys = ("input", "target", "valid")
-        def make_transform(elastic_probability=.30, elastic_magnitude=(4., 8.)):
+        geometry = SHARED_GEOMETRY
+        elastic_probability = (
+            geometry.vessel_elastic_probability
+            if vessel_elastic_probability is None else float(vessel_elastic_probability)
+        )
+        elastic_maximum = (
+            geometry.vessel_maximum_displacement_px_at_512
+            if vessel_maximum_displacement_px is None
+            else float(vessel_maximum_displacement_px)
+        )
+        def make_transform(category: str):
             transforms = [
                 EnsureTyped(keys=(*keys, "sampling_weight"), dtype=None, track_meta=False),
-                RandWeightedCropd(
-                    keys=keys, w_key="sampling_weight", spatial_size=patch_shape,
-                    num_samples=1,
-                ),
             ]
+            if not self.preserve_full_frame:
+                transforms.append(
+                    RandSpatialCropd(keys=keys, roi_size=patch_shape, random_size=False)
+                    if category == "random" else
+                    RandWeightedCropd(
+                        keys=keys, w_key="sampling_weight", spatial_size=patch_shape,
+                        num_samples=1,
+                    )
+                )
             if augment:
-                faithful = augmentation_profile == "nnunet_v2"
                 transforms.extend([
-                    RandFlipd(keys=keys, prob=.5, spatial_axis=0),
-                    RandFlipd(keys=keys, prob=.5, spatial_axis=1),
+                    RandFlipd(keys=keys, prob=geometry.horizontal_flip_probability, spatial_axis=0),
+                    RandFlipd(keys=keys, prob=geometry.vertical_flip_probability, spatial_axis=1),
                     RandAffined(
-                        keys=keys, prob=1. if faithful else .85,
-                        rotate_range=(np.pi if faithful else np.deg2rad(30.),),
-                        scale_range=(((-.3, .8), (-.3, .8)) if faithful else (.15, .15)),
-                        translate_range=((0, 0) if faithful else (40, 40)),
+                        keys=keys, prob=1.,
+                        rotate_range=(np.deg2rad(geometry.maximum_rotation_degrees),),
+                        scale_range=(
+                            geometry.scale_range[1] - 1.,
+                            geometry.scale_range[1] - 1.,
+                        ),
+                        translate_range=tuple(
+                            round(size * geometry.maximum_translation_fraction)
+                            for size in patch_shape
+                        ),
                         mode=("bilinear", "nearest", "nearest"),
-                        padding_mode="border",
+                        # Border replication stretches instruments that cross
+                        # the FOV boundary into curved-looking edge artifacts.
+                        # Constant padding keeps geometry honest; `valid` is
+                        # transformed with zeros so padded pixels are excluded.
+                        padding_mode="zeros",
                     ),
-                    *([] if faithful else [VesselOnlyElasticd(
-                        tool_indices=(2, 3, 4), probability=elastic_probability,
-                        magnitude_range=elastic_magnitude,
+                    *([] if self.vessel_index is None else [VesselOnlyElasticd(
+                        tool_indices=self.tool_indices,
+                        probability=elastic_probability,
+                        magnitude_range=(float(vessel_minimum_displacement_px), elastic_maximum),
+                        spacing=tuple(
+                            max(1, round(size / control_points))
+                            for size, control_points in zip(
+                                patch_shape, geometry.vessel_elastic_control_shape, strict=True,
+                            )
+                        ),
+                        radius_fraction_range=geometry.vessel_elastic_radius_fraction_range,
                     )]),
-                    FundusPhotometricd(augmentation_profile),
-                    *([NNUNetV2LowResolutiond(.25)] if faithful else []),
-                    RandGaussianSmoothd(
-                        keys=("input",),
-                        prob={"hard": .15, "nnunet_v2": .3}[augmentation_profile],
-                        sigma_x=(.25, 1.), sigma_y=(.25, 1.),
+                    FundusIntensityAugmentationd(
+                        augmentation_profile,
+                        identity_probability=photometric_identity_probability,
                     ),
                 ])
             return Compose(transforms)
         self.transforms = {
-            "weighted": make_transform(), "tool": make_transform(0.),
-            "major_vessel": make_transform(.30, (4., 8.)),
-            "thin_vessel": make_transform(.60, (8., 14.)),
-            "context": make_transform(.20, (4., 8.)),
+            category: make_transform(category)
+            for category in ("random", "weighted", *self.categories)
         }
 
     def __len__(self) -> int:
@@ -362,14 +568,16 @@ class MONAIFundusPatchDataset(Sequence):
     def __getitem__(self, index: int) -> dict:
         sample = self.dataset[self.indices[index % len(self.indices)]]
         target = sample["target"]
-        category = "weighted"
+        category = "random" if self.sampling_regime == "random" else "weighted"
         if self.sampling_regime == "structured":
             category = self.categories[(index // len(self.indices)) % len(self.categories)]
         sampling_weight = self._sampling_weight(target, category)
         transformed = self.transforms[category]({
             "input": sample["input"], "target": target,
             "valid": sample["valid"], "sampling_weight": sampling_weight,
-        })[0]
+        })
+        if isinstance(transformed, list):
+            transformed = transformed[0]
         return {
             "input": transformed["input"].float().clamp(0, 1),
             "target": transformed["target"].float().clamp(0, 1),
@@ -378,15 +586,24 @@ class MONAIFundusPatchDataset(Sequence):
             "crop_category": category,
         }
 
-    @staticmethod
-    def _sampling_weight(target, category):
+    def _sampling_weight(self, target, category):
         shape = target.shape[-2:]
+        vessel = (
+            (target[self.vessel_index] >= .5).astype(np.uint8)
+            if self.vessel_index is not None else np.zeros(shape, np.uint8)
+        )
+        tools = (
+            np.max(target[list(self.tool_indices)], axis=0) >= .5
+            if self.tool_indices else np.zeros(shape, bool)
+        )
+        if category == "random":
+            return np.ones((1, *shape), dtype=np.float32)
         if category == "weighted":
             weight = np.full(shape, .05, dtype=np.float32)
-            weight += 4. * target[0] + target[1] + 3. * np.max(target[2:], axis=0)
+            weight += 4. * vessel + 3. * tools
+            if self.ilm_index is not None:
+                weight += target[self.ilm_index]
             return weight[None]
-        vessel = (target[0] >= .5).astype(np.uint8)
-        tools = np.max(target[2:], axis=0) >= .5
         if category == "tool":
             focus = tools
         elif category in {"thin_vessel", "major_vessel"} and vessel.any():
@@ -459,11 +676,7 @@ class InMemoryOCTProjectionDataset(Sequence):
     This roughly halves RAM use without quantizing the stored labels to bytes.
     """
 
-    DEFAULT_PROJECTIONS = (
-        ProjectionSpec("full_std", "std"),
-        ProjectionSpec("full_mean", "mean"),
-        ProjectionSpec("p10_shadow", "percentile", percentile=10, invert=True),
-    )
+    DEFAULT_PROJECTIONS = OCT_PROJECTION_PRESETS["std_mean_p10"]
 
     def __init__(
         self,
@@ -553,6 +766,7 @@ class InMemoryNativeOCTProjectionDataset(Sequence):
         self,
         raw_root: str | Path,
         *,
+        semantic_mask_cache: str | Path | None = None,
         label_ids: Sequence[int] | None = None,
         background_label: int = 0,
         projection_specs: tuple[ProjectionSpec, ...] | None = None,
@@ -561,6 +775,14 @@ class InMemoryNativeOCTProjectionDataset(Sequence):
         progress: Callable[[int, int, str], None] | None = None,
     ) -> None:
         self.raw = FidoDataset(raw_root)
+        semantic_cache = (
+            SemanticMaskCache.load(semantic_mask_cache)
+            if semantic_mask_cache is not None else None
+        )
+        semantic_by_id = (
+            {case_id: semantic_cache.masks[index] for index, case_id in enumerate(semantic_cache.case_ids)}
+            if semantic_cache is not None else {}
+        )
         self.background_label = int(background_label)
         self.projection_specs = tuple(projection_specs or self.DEFAULT_PROJECTIONS)
         if not self.projection_specs:
@@ -569,7 +791,10 @@ class InMemoryNativeOCTProjectionDataset(Sequence):
         selected_case_ids = None if case_ids is None else set(case_ids)
         references = tuple(
             reference for reference in self.raw.references
-            if self._segmentation_paths(reference)
+            if (
+                reference.case_id in semantic_by_id
+                if semantic_cache is not None else self._segmentation_paths(reference)
+            )
             and (selected_case_ids is None or reference.case_id in selected_case_ids)
         )
         if not references:
@@ -578,10 +803,31 @@ class InMemoryNativeOCTProjectionDataset(Sequence):
         if requested_labels is not None:
             self._validate_label_ids(requested_labels)
         discovered: set[int] = set()
-        pending: list[tuple[str, str, np.ndarray, dict[int, np.ndarray]]] = []
+        pending: list[
+            tuple[str, str, np.ndarray, dict[int, np.ndarray] | np.ndarray]
+        ] = []
         total = len(references)
         for index, reference in enumerate(references, start=1):
             case = self.raw.load(reference)
+            channels = np.stack([
+                ProjectionGenerator(specification).generate(case).image
+                for specification in self.projection_specs
+            ])
+            if semantic_cache is not None:
+                target = semantic_by_id[case.case_id]
+                if target.shape[1:] != channels.shape[1:]:
+                    raise ValueError(
+                        f"projection/semantic-cache grid mismatch for {case.case_id}: "
+                        f"{channels.shape[1:]} != {target.shape[1:]}"
+                    )
+                pending.append((
+                    case.case_id, str(case.metadata["scenario"]),
+                    np.ascontiguousarray(channels, dtype=self.cache_dtype),
+                    np.ascontiguousarray(target, dtype=bool),
+                ))
+                if progress is not None:
+                    progress(index, total, case.case_id)
+                continue
             paths = self._segmentation_paths(reference)
             if len(paths) != case.oct_volume.shape[0]:
                 raise ValueError(
@@ -594,10 +840,6 @@ class InMemoryNativeOCTProjectionDataset(Sequence):
                     f"segmentation/OCT shape mismatch for {case.case_id}: "
                     f"{segmentation.shape} != {case.oct_volume.shape}"
                 )
-            channels = np.stack([
-                ProjectionGenerator(specification).generate(case).image
-                for specification in self.projection_specs
-            ])
             present = set(int(value) for value in np.unique(segmentation))
             present.discard(self.background_label)
             discovered.update(present)
@@ -622,15 +864,23 @@ class InMemoryNativeOCTProjectionDataset(Sequence):
             if progress is not None:
                 progress(index, total, case.case_id)
 
-        self.label_ids = requested_labels or tuple(sorted(discovered))
-        self._validate_label_ids(self.label_ids)
-        self.class_names = tuple(f"label_{value}" for value in self.label_ids)
+        self.label_ids = None if semantic_cache is not None else (
+            requested_labels or tuple(sorted(discovered))
+        )
+        if self.label_ids is not None:
+            self._validate_label_ids(self.label_ids)
+        self.class_names = (
+            semantic_cache.class_names if semantic_cache is not None
+            else tuple(f"label_{value}" for value in self.label_ids)
+        )
         self._samples: list[CachedProjectionSample] = []
         for case_id, scenario, channels, targets in pending:
-            target = np.stack([
-                targets.get(label, np.zeros(channels.shape[1:], dtype=bool))
-                for label in self.label_ids
-            ])
+            target = (
+                targets if semantic_cache is not None else np.stack([
+                    targets.get(label, np.zeros(channels.shape[1:], dtype=bool))
+                    for label in self.label_ids
+                ])
+            )
             valid = np.ones((1, *target.shape[1:]), dtype=np.float32)
             self._samples.append(CachedProjectionSample(
                 case_id=case_id, scenario=scenario, input=channels,

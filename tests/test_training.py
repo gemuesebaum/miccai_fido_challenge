@@ -11,7 +11,7 @@ from fido_pipeline.training import (
     SegmentationTrainer, TrainerConfiguration, presence_balanced_sampler,
     ToolObjectConsistencyPostprocessor,
     SegmentationInferenceEngine,
-    TrainingAugmentationAnalyzer,
+    TrainingAugmentationAnalyzer, TargetSubsetDataset,
     grouped_scenario_split, grouped_scenario_train_validation_test_split,
 )
 from test_fido_dataset import build_case
@@ -274,6 +274,28 @@ def test_projection_input_modes_repeat_the_requested_channel():
         result = apply_projection_mode(image, mode)
         assert result.shape == image.shape
         assert torch.all(result == value)
+
+
+def test_target_subset_preserves_oct_input_metadata(tmp_path):
+    build_case(tmp_path, depth=3, size=6)
+    segmentation_dir = (
+        tmp_path / "Task 2" / "scenario_a" / "iOCT Microscope" /
+        "Volume" / "00001" / "Segmentation"
+    )
+    segmentation_dir.mkdir(parents=True, exist_ok=True)
+    from PIL import Image
+    for index in range(3):
+        labels = np.zeros((6, 6), dtype=np.uint8)
+        labels[1:3, 1:3] = 3
+        labels[2:4, 4:6] = 12
+        Image.fromarray(labels).save(segmentation_dir / f"{index:05d}.png")
+
+    source = InMemoryNativeOCTProjectionDataset(tmp_path)
+    subset = TargetSubsetDataset(source, ("label_3",))
+    assert subset.projection_names == source.projection_names
+    assert subset.label_ids == source.label_ids
+    assert subset.class_names == ("label_3",)
+    assert subset[0]["target"].shape[0] == 1
 
 
 def test_oct_augmentation_joint_output_contract():

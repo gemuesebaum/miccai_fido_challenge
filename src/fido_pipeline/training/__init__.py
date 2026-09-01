@@ -2,12 +2,14 @@
 
 from .augmentation import (
     FundusAugmentationConfiguration, FundusSegmentationAugmentation,
-    OCTAugmentationConfiguration, OCTSegmentationAugmentation, apply_projection_mode,
+    OCTAugmentationConfiguration, OCTSegmentationAugmentation,
+    SharedGeometricAugmentationConfiguration, SHARED_GEOMETRY,
+    apply_projection_mode,
 )
 from .annotations import RawMicroscopeAnnotation, RawMicroscopeAnnotationReader
 from .datasets import (
     FundusSegmentationDataset, InMemoryNativeFundusDataset,
-    MONAIFundusPatchDataset,
+    MONAIFundusPatchDataset, TargetSubsetDataset,
     InMemoryNativeOCTProjectionDataset,
     InMemoryOCTProjectionDataset, OCTSegmentationDataset,
 )
@@ -19,7 +21,27 @@ from .inference import OCTSegmentationInferenceEngine, OCTSegmentationInferenceR
 from .monitoring import TrainingRunMonitor
 from .run_analysis import FundusTrainingRunAnalyzer
 from .run_comparison import FundusTrainingRunComparator
+from .ensemble_evaluation import FundusEnsembleEvaluator
 from .oct_run_analysis import OCTTrainingRunAnalyzer
+from .oct_run_comparison import OCTTrainingRunComparator
+from .oct_mask_inspection import (
+    OCTMaskInspectionResult, OCTMaskInspectionVisualizer, OCTTestMaskInspector,
+)
+from .oct_class_inspection import (
+    OCTClassInspection, OCTClassInspector, OCTClassVisualizer,
+)
+from .oct_semantic_mapping import (
+    OCTSemanticMappingConfiguration, OCTSemanticMappingEstimator,
+)
+from .oct_native_semantics import (
+    HomographyFilteredILMExtractor, Label7DonutILMExtractor, NativeOCTSemanticMapper,
+    OCTSemanticComparisonVisualizer, OCTSemanticTarget,
+)
+from .fundus_visible_vessels import (
+    FundusVisibleVesselInspection, FundusVisibleVesselInspector,
+    FundusVisibleVesselVisualizer,
+)
+from .semantic_mask_cache import SemanticMaskCache, SemanticMaskCacheData
 from .sampling import presence_balanced_sampler
 from .splits import grouped_scenario_split, grouped_scenario_train_validation_test_split
 from .targets import OCTTarget, OCTTargetGenerator, OCTTargetStore
@@ -28,8 +50,9 @@ from .visualization import OCTTargetVisualizer
 
 __all__ = [
     "FundusSegmentationDataset", "InMemoryNativeFundusDataset",
-    "MONAIFundusPatchDataset",
+    "MONAIFundusPatchDataset", "TargetSubsetDataset",
     "FundusAugmentationConfiguration", "FundusSegmentationAugmentation",
+    "SharedGeometricAugmentationConfiguration", "SHARED_GEOMETRY",
     "InMemoryNativeOCTProjectionDataset",
     "InMemoryOCTProjectionDataset", "MultilabelSegmentationLoss",
     "ToolObjectConsistencyPostprocessor",
@@ -40,9 +63,18 @@ __all__ = [
     "OCTSegmentationDataset", "OCTTargetVisualizer",
     "OCTTarget", "OCTTargetGenerator", "OCTTargetStore", "SegmentationTrainer",
     "TrainerConfiguration", "TrainingRunMonitor", "FundusTrainingRunAnalyzer",
-    "FundusTrainingRunComparator",
+    "FundusTrainingRunComparator", "FundusEnsembleEvaluator",
     "presence_balanced_sampler",
-    "OCTTrainingRunAnalyzer",
+    "OCTTrainingRunAnalyzer", "OCTTrainingRunComparator",
+    "OCTMaskInspectionResult", "OCTMaskInspectionVisualizer", "OCTTestMaskInspector",
+    "OCTClassInspection", "OCTClassInspector", "OCTClassVisualizer",
+    "OCTSemanticMappingConfiguration", "OCTSemanticMappingEstimator",
+    "NativeOCTSemanticMapper", "OCTSemanticComparisonVisualizer", "OCTSemanticTarget",
+    "Label7DonutILMExtractor",
+    "HomographyFilteredILMExtractor",
+    "FundusVisibleVesselInspection", "FundusVisibleVesselInspector",
+    "FundusVisibleVesselVisualizer",
+    "SemanticMaskCache", "SemanticMaskCacheData",
     "OCTSegmentationInferenceEngine",
     "OCTSegmentationInferenceResult", "grouped_scenario_split",
     "grouped_scenario_train_validation_test_split",

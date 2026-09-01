@@ -12,10 +12,12 @@ import torch
 from fido_pipeline.data import FidoDataset
 
 from .annotations import RawMicroscopeAnnotationReader
-from .augmentation import OCTSegmentationAugmentation
+from .augmentation import (
+    OCTAugmentationConfiguration, OCTSegmentationAugmentation, SHARED_GEOMETRY,
+)
 from .datasets import (
     InMemoryNativeFundusDataset, InMemoryNativeOCTProjectionDataset,
-    MONAIFundusPatchDataset,
+    MONAIFundusPatchDataset, TargetSubsetDataset,
 )
 
 
@@ -32,6 +34,13 @@ class TrainingAugmentationAnalyzer:
         seed: int = 0, device: str = "auto",
         oct_label_ids: Sequence[int] | None = None,
         fundus_profile: str = "hard",
+        task: Literal["vessels", "tools"] = "vessels",
+        fundus_mask_cache: str | Path = "data/processed/semantic_masks_v1/fundus_masks.npz",
+        oct_mask_cache: str | Path = "data/processed/semantic_masks_v1/oct_masks.npz",
+        oct_visualization_shape: tuple[int, int] = (512, 512),
+        visualization_elastic_probability: float | None = None,
+        visualization_elastic_minimum_px: float = 0.,
+        visualization_elastic_maximum_px: float | None = None,
     ) -> None:
         self.raw_root = Path(raw_root)
         self.modality = modality
@@ -42,6 +51,15 @@ class TrainingAugmentationAnalyzer:
         )
         self.oct_label_ids = None if oct_label_ids is None else tuple(oct_label_ids)
         self.fundus_profile = fundus_profile
+        self.task = task
+        self.fundus_mask_cache = Path(fundus_mask_cache)
+        self.oct_mask_cache = Path(oct_mask_cache)
+        self.oct_visualization_shape = tuple(map(int, oct_visualization_shape))
+        self.visualization_elastic_probability = visualization_elastic_probability
+        self.visualization_elastic_minimum_px = float(visualization_elastic_minimum_px)
+        self.visualization_elastic_maximum_px = visualization_elastic_maximum_px
+        if task not in {"vessels", "tools"}:
+            raise ValueError("task must be vessels or tools")
         raw = FidoDataset(self.raw_root)
         annotation_reader = RawMicroscopeAnnotationReader()
         if modality == "fundus":
@@ -95,7 +113,8 @@ class TrainingAugmentationAnalyzer:
                 )
                 row += 1
         figure.suptitle(
-            f"{self.modality.upper()} {self.fundus_profile if self.modality == 'fundus' else ''} augmentation · seed {self.seed}", y=1.0,
+            f"{self.modality.upper()} · {self.task} · "
+            f"{self.fundus_profile if self.modality == 'fundus' else 'OCT'} augmentation · seed {self.seed}", y=1.0,
         )
         figure.tight_layout()
         return figure
@@ -118,7 +137,9 @@ class TrainingAugmentationAnalyzer:
         for profile in profiles:
             analyzer = TrainingAugmentationAnalyzer(
                 self.raw_root, modality="fundus", seed=self.seed,
-                device=str(self.device), fundus_profile=profile,
+                device=str(self.device), fundus_profile=profile, task=self.task,
+                fundus_mask_cache=self.fundus_mask_cache,
+                oct_mask_cache=self.oct_mask_cache,
             )
             figures[profile] = analyzer.show(
                 augmentations_per_case=augmentations_per_profile,
@@ -171,13 +192,13 @@ class TrainingAugmentationAnalyzer:
         if case_id is not None:
             if case_id not in self.case_ids:
                 raise KeyError(f"unknown eligible case ID: {case_id}")
-            return InMemoryNativeFundusDataset(self.raw_root, case_ids=(case_id,)), case_id
+            return self._fundus_dataset(case_id), case_id
         order = np.random.default_rng(self.seed).permutation(len(self.case_ids))
         for index in order:
             candidate = self.case_ids[int(index)]
-            dataset = InMemoryNativeFundusDataset(self.raw_root, case_ids=(candidate,))
+            dataset = self._fundus_dataset(candidate)
             target = dataset[0]["target"]
-            if target[0].any() and target[2:].any():
+            if target.any():
                 return dataset, candidate
         raise ValueError("no fundus case containing both vessels and an operating tool was found")
 
@@ -208,21 +229,66 @@ class TrainingAugmentationAnalyzer:
 
     def _load(self, case_id, count):
         if self.modality == "fundus":
-            dataset = InMemoryNativeFundusDataset(self.raw_root, case_ids=(case_id,))
+            dataset = self._fundus_dataset(case_id)
             augmented = MONAIFundusPatchDataset(
                 dataset, (0,), augment=True,
                 augmentation_profile=self.fundus_profile,
+                sampling_regime="structured" if self.task == "vessels" else "weighted",
+                patch_shape=(
+                    tuple(dataset[0]["input"].shape[-2:])
+                    if self.task == "tools" else (512, 512)
+                ),
+                preserve_full_frame=self.task == "tools",
+                vessel_elastic_probability=self.visualization_elastic_probability,
+                vessel_minimum_displacement_px=self.visualization_elastic_minimum_px,
+                vessel_maximum_displacement_px=self.visualization_elastic_maximum_px,
             )
             draws = [augmented[0] for _ in range(count)]
         else:
             dataset = InMemoryNativeOCTProjectionDataset(
-                self.raw_root, case_ids=(case_id,), label_ids=self.oct_label_ids,
+                self.raw_root, case_ids=(case_id,),
+                semantic_mask_cache=self.oct_mask_cache,
             )
-            transform = OCTSegmentationAugmentation().to(self.device)
+            requested = (
+                ("vessels",) if self.task == "vessels"
+                else tuple(name for name in dataset.class_names if name != "vessels")
+            )
+            dataset = TargetSubsetDataset(dataset, requested)
+            transform = OCTSegmentationAugmentation(OCTAugmentationConfiguration(
+                # The inspection view is deliberately square and fixed to the
+                # STD channel. Training retains its independently configured
+                # projection modes and spatial shape.
+                output_shape=self.oct_visualization_shape,
+                projection_mode_probabilities=(1., 0., 0., 0.),
+                elastic_probability=(
+                    (self.visualization_elastic_probability
+                     if self.visualization_elastic_probability is not None
+                     else SHARED_GEOMETRY.vessel_elastic_probability)
+                    if self.task == "vessels" else 0.
+                ),
+                maximum_elastic_displacement_px=(
+                    (self.visualization_elastic_maximum_px
+                     if self.visualization_elastic_maximum_px is not None
+                     else SHARED_GEOMETRY.vessel_maximum_displacement_px_at_512)
+                    if self.task == "vessels" else 0.
+                ),
+                photometric_identity_probability=.15,
+            )).to(self.device)
             sample = dataset[0]
             image = torch.from_numpy(sample["input"])[None].to(self.device)
             target = torch.from_numpy(sample["target"])[None].to(self.device)
             valid = torch.from_numpy(sample["valid"])[None].to(self.device)
+            display_sample = dict(sample)
+            display_sample["input"] = torch.nn.functional.interpolate(
+                image, size=self.oct_visualization_shape,
+                mode="bilinear", align_corners=False,
+            )[0].cpu()
+            display_sample["target"] = torch.nn.functional.interpolate(
+                target, size=self.oct_visualization_shape, mode="nearest",
+            )[0].cpu()
+            display_sample["valid"] = torch.nn.functional.interpolate(
+                valid, size=self.oct_visualization_shape, mode="nearest",
+            )[0].cpu()
             draws = []
             for _ in range(count):
                 output = transform(image, target, valid)
@@ -230,8 +296,19 @@ class TrainingAugmentationAnalyzer:
                     "input": output[0][0].cpu(), "target": output[1][0].cpu(),
                     "valid": output[2][0].cpu(),
                 })
-            return sample, draws, dataset.class_names
+            return display_sample, draws, dataset.class_names
         return dataset[0], draws, dataset.class_names
+
+    def _fundus_dataset(self, case_id: str):
+        dataset = InMemoryNativeFundusDataset(
+            self.raw_root, case_ids=(case_id,),
+            semantic_mask_cache=self.fundus_mask_cache,
+        )
+        requested = (
+            ("vessels",) if self.task == "vessels"
+            else tuple(name for name in dataset.class_names if name != "vessels")
+        )
+        return TargetSubsetDataset(dataset, requested)
 
     def _draw_row(
         self, axes, image, target, title, class_names, input_channel,

@@ -1,0 +1,146 @@
+"""Composable single-model and ensemble semantic-mask providers."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from time import perf_counter
+
+import cv2
+import numpy as np
+
+from fido_pipeline.training import ToolObjectConsistencyPostprocessor
+
+from .baseclass import MaskProvider, ModalityPreprocessor, ProbabilityMerger, ProbabilityPredictor
+from .models import MaskPrediction
+
+
+class MeanProbabilityMerger(ProbabilityMerger):
+    def merge(self, probabilities: tuple[np.ndarray, ...]) -> np.ndarray:
+        if not probabilities:
+            raise ValueError("at least one probability prediction is required")
+        shape = probabilities[0].shape
+        if any(value.shape != shape for value in probabilities):
+            raise ValueError("ensemble predictions must have identical shapes")
+        return np.mean(np.stack(probabilities), axis=0, dtype=np.float32)
+
+
+class TorchSegmentationPredictor(ProbabilityPredictor):
+    """Thin adapter around the existing native-resolution inference engine."""
+
+    def __init__(
+        self, model, *, device="auto", roi_size=None, overlap=.5,
+        window_batch_size=4, tta="none",
+    ) -> None:
+        from fido_pipeline.training import SegmentationInferenceEngine
+        self.engine = SegmentationInferenceEngine(
+            model, device=device, roi_size=roi_size, overlap=overlap,
+            window_batch_size=window_batch_size, tta=tta,
+        )
+
+    def predict_probability(self, image: np.ndarray) -> np.ndarray:
+        return self.engine.predict(image, object_consistency=False).raw_probability
+
+
+class SemanticMaskProvider(MaskProvider):
+    """One provider supports both a single predictor and probability ensembles."""
+
+    def __init__(
+        self,
+        *,
+        preprocessor: ModalityPreprocessor,
+        predictors: Sequence[ProbabilityPredictor],
+        class_names: Sequence[str],
+        output_shape: tuple[int, int],
+        thresholds: float | Mapping[str, float] = .5,
+        merger: ProbabilityMerger | None = None,
+        class_mapping: Mapping[str, str] | None = None,
+        output_class_names: Sequence[str] | None = None,
+        exclusive_tool_classes: Sequence[str] = (),
+        object_discovery_dilation_px: int = 8,
+        source_to_mask=None,
+    ) -> None:
+        if not predictors:
+            raise ValueError("at least one segmentation predictor is required")
+        self.preprocessor = preprocessor
+        self.predictors = tuple(predictors)
+        self.input_class_names = tuple(class_names)
+        self.output_class_names = tuple(output_class_names or class_names)
+        self.output_shape = tuple(map(int, output_shape))
+        self.thresholds = thresholds
+        self.merger = merger or MeanProbabilityMerger()
+        self.class_mapping = dict(class_mapping or {
+            name: name for name in self.input_class_names
+        })
+        unknown = set(self.class_mapping) - set(self.input_class_names)
+        unknown_outputs = set(self.class_mapping.values()) - set(self.output_class_names)
+        if unknown or unknown_outputs:
+            raise ValueError(f"invalid class mapping inputs={unknown}, outputs={unknown_outputs}")
+        tool_indices = tuple(
+            self.output_class_names.index(name) for name in exclusive_tool_classes
+        )
+        self.postprocessor = (
+            ToolObjectConsistencyPostprocessor(
+                tool_indices, discovery_dilation_radius_px=object_discovery_dilation_px,
+            ) if tool_indices else None
+        )
+        self._source_to_mask = source_to_mask
+
+    def provide(self, source: np.ndarray) -> MaskPrediction:
+        started = perf_counter()
+        prepared, diagnostics = self.preprocessor.prepare(source)
+        individual = tuple(
+            np.asarray(predictor.predict_probability(prepared), dtype=np.float32)
+            for predictor in self.predictors
+        )
+        if any(value.shape[0] != len(self.input_class_names) for value in individual):
+            raise ValueError("model output channels do not match configured class_names")
+        merged = self._resize(self.merger.merge(individual))
+        probability = self._map_classes(merged)
+        if self.postprocessor is not None:
+            probability = self.postprocessor(probability)
+        thresholds = self._thresholds()
+        mask = probability >= thresholds[:, None, None]
+        transform = self._resolve_source_to_mask(source, probability.shape[-2:])
+        return MaskPrediction(
+            probability=probability, mask=mask,
+            class_names=self.output_class_names, source_to_mask=transform,
+            runtime_ms=(perf_counter() - started) * 1000,
+            diagnostics={
+                **diagnostics, "ensemble_size": len(individual),
+                "output_shape": tuple(probability.shape[-2:]),
+            },
+        )
+
+    def _resize(self, probability):
+        if probability.shape[-2:] == self.output_shape:
+            return np.ascontiguousarray(probability)
+        height, width = self.output_shape
+        return np.stack([
+            cv2.resize(channel, (width, height), interpolation=cv2.INTER_LINEAR)
+            for channel in probability
+        ]).astype(np.float32)
+
+    def _map_classes(self, probability):
+        result = np.zeros((len(self.output_class_names), *probability.shape[-2:]), np.float32)
+        for input_name, output_name in self.class_mapping.items():
+            source = self.input_class_names.index(input_name)
+            target = self.output_class_names.index(output_name)
+            result[target] = np.maximum(result[target], probability[source])
+        return result
+
+    def _thresholds(self):
+        if isinstance(self.thresholds, Mapping):
+            return np.asarray([
+                self.thresholds.get(name, .5) for name in self.output_class_names
+            ], dtype=np.float32)
+        return np.full(len(self.output_class_names), float(self.thresholds), np.float32)
+
+    def _resolve_source_to_mask(self, source, mask_shape):
+        if callable(self._source_to_mask):
+            return np.asarray(self._source_to_mask(source, mask_shape), dtype=np.float64)
+        if self._source_to_mask is not None:
+            return np.asarray(self._source_to_mask, dtype=np.float64)
+        source_shape = source.shape[:2] if source.ndim < 3 or source.shape[-1] in (1, 3, 4) else mask_shape
+        source_height, source_width = source_shape
+        mask_height, mask_width = mask_shape
+        return np.diag((mask_width / source_width, mask_height / source_height, 1.)).astype(np.float64)
