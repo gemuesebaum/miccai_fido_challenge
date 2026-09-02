@@ -35,6 +35,10 @@ class CorrespondenceFilter(ABC):
     @abstractmethod
     def filter(self, correspondences: MatchResult) -> MatchResult: ...
 
+    def filter_for_pair(self, correspondences: MatchResult, pair: MaskPair) -> MatchResult:
+        """Pair-aware hook; ordinary confidence filters ignore the mask pair."""
+        return self.filter(correspondences)
+
 
 class MaskHomographyRefiner(ABC):
     @abstractmethod

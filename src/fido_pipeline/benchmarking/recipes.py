@@ -11,6 +11,7 @@ from fido_pipeline.mask_registration import (
     BinaryUnionRepresentation,
     ClassAwareDiceRefiner,
     FinalDiceCandidateSelector,
+    FundusToolTipCropper,
     GeometricTestTimeAugmentation,
     MaskProcessorChain,
     MaskRegistrationPipeline,
@@ -18,6 +19,7 @@ from fido_pipeline.mask_registration import (
     NeverFallback,
     NoRefinement,
     RoMaTestTimeAugmentationProvider,
+    SemanticEndpointEvidenceFilter,
     SelectClassesProcessor,
     SemanticColorRepresentation,
     TopFractionCorrespondenceFilter,
@@ -54,7 +56,12 @@ class RecipeSpecification:
     roma_precise_only_if_median_improves: bool = True
     roma_correspondences: int = 2_000
     roma_balanced_sampling: bool = True
+    fundus_tool_tip_crop: bool = False
+    fundus_tool_tip_crop_shape: tuple[int, int] = (512, 512)
     top_fraction: float = 0.2
+    endpoint_evidence_filter: bool = True
+    endpoint_evidence_radius_px: int = 8
+    endpoint_evidence_same_class: bool = True
     reprojection_threshold_px: float = 20.0
     magsac_confidence: float = 0.999
     magsac_max_iterations: int = 10_000
@@ -304,6 +311,11 @@ class RecipeRegistry:
             turbo_matcher=turbo,
             precise_matcher=precise,
             use_precise_only_if_median_improves=spec.roma_precise_only_if_median_improves,
+            fixed_cropper=(
+                FundusToolTipCropper(
+                    spec.fundus_tool_tip_crop_shape, threshold=spec.mask_threshold,
+                ) if spec.fundus_tool_tip_crop else None
+            ),
         )
         refiner = NoRefinement()
         if spec.dice_refinement:
@@ -321,7 +333,14 @@ class RecipeRegistry:
             name=spec.name,
             mask_processor=MaskProcessorChain(processors),
             correspondence_provider=provider,
-            correspondence_filters=(TopFractionCorrespondenceFilter(spec.top_fraction),),
+            correspondence_filters=(
+                *((SemanticEndpointEvidenceFilter(
+                    radius_px=spec.endpoint_evidence_radius_px,
+                    threshold=spec.mask_threshold,
+                    require_same_class=spec.endpoint_evidence_same_class,
+                ),) if spec.endpoint_evidence_filter else ()),
+                TopFractionCorrespondenceFilter(spec.top_fraction),
+            ),
             homography_estimator=OpenCVHomographyEstimator(
                 reprojection_threshold=spec.reprojection_threshold_px,
                 confidence=spec.magsac_confidence,

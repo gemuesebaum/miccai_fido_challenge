@@ -27,10 +27,11 @@ class FundusPreprocessor(ModalityPreprocessor):
 class OCTProjectionPreprocessor(ModalityPreprocessor):
     """Generate the exact std/mean/dark three-channel legacy projection bank."""
 
-    def __init__(self, projection_specs=None) -> None:
+    def __init__(self, projection_specs=None, *, flip_horizontal: bool = True) -> None:
         self.projection_specs = tuple(
             projection_specs or InMemoryOCTProjectionDataset.DEFAULT_PROJECTIONS
         )
+        self.flip_horizontal = bool(flip_horizontal)
 
     def prepare(self, source: np.ndarray) -> tuple[np.ndarray, dict]:
         volume = np.asarray(source)
@@ -49,8 +50,13 @@ class OCTProjectionPreprocessor(ModalityPreprocessor):
             ProjectionGenerator(specification).generate(case).image
             for specification in self.projection_specs
         ]).astype(np.float32)
+        if self.flip_horizontal:
+            channels = np.flip(channels, axis=2)
         return np.ascontiguousarray(channels), {
             "source_shape": tuple(volume.shape),
             "prepared_shape": tuple(channels.shape),
             "projection_names": tuple(spec.name for spec in self.projection_specs),
+            "orientation_operations": (
+                ("flip_horizontal",) if self.flip_horizontal else ()
+            ),
         }

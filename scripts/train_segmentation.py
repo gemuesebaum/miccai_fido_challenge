@@ -18,10 +18,13 @@ from fido_pipeline.training import (
     OCTSegmentationAugmentation, SegmentationTrainer,
     TrainerConfiguration, SHARED_GEOMETRY, grouped_scenario_split,
     grouped_scenario_train_validation_test_split,
+    hybrid_scenario_train_validation_test_split,
     presence_balanced_sampler, TargetSubsetDataset,
 )
 from fido_pipeline.training.models import (
-    FundusConvNeXtUNet, FundusHighResolutionConvNeXtUNet, FundusNNUNetV2,
+    FundusConvNeXtUNet, FundusHighResolutionConvNeXtUNet,
+    FundusHighResolutionToolUnionConvNeXtUNet, FundusNNUNetV2,
+    FundusHighResolutionToolExtentConvNeXtUNet, FSGNet,
     OCTEnfaceConvNeXtUNet, OCTHybridConvNeXtUNet, OCTProjectionConvNeXtUNet,
 )
 from fido_pipeline.training.datasets import OCT_PROJECTION_PRESETS, oct_projection_preset
@@ -46,8 +49,9 @@ def main() -> None:
     parser.add_argument("--labels", type=Path, default=Path("data/fido_data"))
     parser.add_argument("--oct-targets", type=Path, default=Path("data/training/oct_targets"))
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--validation-scenarios", nargs="+", required=True)
+    parser.add_argument("--validation-scenarios", nargs="+")
     parser.add_argument("--test-scenarios", nargs="+")
+    parser.add_argument("--train-all", action="store_true")
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--workers", type=int, default=8)
@@ -66,7 +70,10 @@ def main() -> None:
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--no-ema", action="store_true")
     parser.add_argument(
-        "--enface-model-variant", choices=("standard", "high_resolution", "nnunet_v2"),
+        "--enface-model-variant", choices=(
+            "standard", "high_resolution", "high_resolution_tool_union",
+            "high_resolution_tool_extent", "fsg_net", "nnunet_v2",
+        ),
         default="standard",
     )
     parser.add_argument(
@@ -76,6 +83,12 @@ def main() -> None:
     parser.add_argument("--uniform-sampling", action="store_true")
     parser.add_argument("--maximum-sampling-weight", type=float, default=5.0)
     parser.add_argument("--vessel-cldice-weight", type=float, default=0.1)
+    parser.add_argument("--split-mode", choices=("scenario", "hybrid"), default="scenario")
+    parser.add_argument("--validation-fraction", type=float, default=.15)
+    parser.add_argument(
+        "--loss-profile", choices=("control", "object_union", "tool_extent"),
+        default="control",
+    )
     parser.add_argument("--photometric-identity-probability", type=float, default=.15)
     parser.add_argument(
         "--segmentation-task", choices=("all", "tools", "vessels"), default="all",
@@ -126,19 +139,44 @@ def main() -> None:
         model_class = {
             "standard": OCTEnfaceConvNeXtUNet,
             "high_resolution": FundusHighResolutionConvNeXtUNet,
+            "high_resolution_tool_union": FundusHighResolutionToolUnionConvNeXtUNet,
+            "high_resolution_tool_extent": FundusHighResolutionToolExtentConvNeXtUNet,
+            "fsg_net": FSGNet,
             "nnunet_v2": FundusNNUNetV2,
         }[args.enface_model_variant]
-        model = model_class(len(class_names), pretrained=not args.no_pretrained)
+        model_arguments = dict(pretrained=not args.no_pretrained)
+        if args.enface_model_variant in (
+            "high_resolution_tool_union", "high_resolution_tool_extent",
+        ):
+            if args.segmentation_task != "tools":
+                parser.error(f"{args.enface_model_variant} is only valid for the tools task")
+            model_arguments["tool_indices"] = tuple(
+                class_names.index(name)
+                for name in ("forceps", "endoilluminator", "cannula")
+                if name in class_names
+            )
+        model = model_class(len(class_names), **model_arguments)
     else:
         dataset = OCTSegmentationDataset(args.raw, args.oct_targets)
         model_type = OCTHybridConvNeXtUNet if args.model == "oct_hybrid" else OCTProjectionConvNeXtUNet
         model = model_type(5, pretrained=not args.no_pretrained)
-    if args.test_scenarios:
-        train_indices, valid_indices, test_indices = grouped_scenario_train_validation_test_split(
-            dataset.case_ids, validation_scenarios=args.validation_scenarios,
-            test_scenarios=args.test_scenarios,
+    if args.train_all:
+        train_indices = list(range(len(dataset)))
+        valid_indices, test_indices = [], []
+    elif args.test_scenarios:
+        train_indices, valid_indices, test_indices = (
+            hybrid_scenario_train_validation_test_split(
+                dataset.case_ids, test_scenarios=args.test_scenarios,
+                validation_fraction=args.validation_fraction, seed=args.seed,
+            ) if args.split_mode == "hybrid" else
+            grouped_scenario_train_validation_test_split(
+                dataset.case_ids, validation_scenarios=args.validation_scenarios,
+                test_scenarios=args.test_scenarios,
+            )
         )
     else:
+        if not args.validation_scenarios:
+            parser.error("validation scenarios are required unless --train-all is used")
         train_indices, valid_indices = grouped_scenario_split(
             dataset.case_ids, validation_scenarios=args.validation_scenarios
         )
@@ -154,7 +192,10 @@ def main() -> None:
         Subset(dataset, train_indices), sampler=sampler,
         shuffle=sampler is None, **loader_settings,
     )
-    valid_loader = DataLoader(Subset(dataset, valid_indices), shuffle=False, **loader_settings)
+    valid_loader = (
+        DataLoader(Subset(dataset, valid_indices), shuffle=False, **loader_settings)
+        if valid_indices else None
+    )
     test_loader = (
         DataLoader(Subset(dataset, test_indices), shuffle=False, **loader_settings)
         if test_indices else None
@@ -170,12 +211,37 @@ def main() -> None:
     deep_supervision_weights = {
         "standard": (1., .5, .25),
         "high_resolution": (1., .5, .25, .125, .0625),
+        "high_resolution_tool_union": (1., .5, .25, .125, .0625),
+        "high_resolution_tool_extent": (1., .5, .25, .125, .0625),
+        "fsg_net": (1., .5, .25),
         "nnunet_v2": (8 / 15, 4 / 15, 2 / 15, 1 / 15, 0.),
     }[args.enface_model_variant] if args.model in ("oct_enface", "oct_native_enface") else (1., .25, 0.)
+    tool_indices = tuple(
+        class_names.index(name)
+        for name in ("forceps", "endoilluminator", "cannula")
+        if name in class_names
+    )
     loss = MultilabelSegmentationLoss(
         class_weights=class_weights, vessel_index=vessel_index, topk_fraction=.15,
-        vessel_cldice_weight=args.vessel_cldice_weight if has_vessels else 0.,
+        vessel_cldice_weight=(
+            max(args.vessel_cldice_weight, .2)
+            if has_vessels and args.loss_profile == "object_union"
+            else args.vessel_cldice_weight if has_vessels else 0.
+        ),
+        vessel_boundary_weight=.1 if has_vessels and args.loss_profile == "object_union" else 0.,
+        topk_bce_mix=.2 if args.loss_profile == "object_union" else 0.,
+        tool_indices=(
+            tool_indices if args.loss_profile in ("object_union", "tool_extent") else ()
+        ),
+        tool_identity_weight=.1 if args.loss_profile == "object_union" else 0.,
+        tool_object_identity_weight=.1 if args.loss_profile == "object_union" else 0.,
+        tool_union_dice_weight=.35 if args.loss_profile == "object_union" else 0.,
+        tool_union_bce_weight=.2 if args.loss_profile == "object_union" else 0.,
+        tool_separation_weight=0.,
         deep_supervision_weights=deep_supervision_weights,
+        structured_tool_extent_weight=.4 if args.loss_profile == "tool_extent" else 0.,
+        structured_tool_boundary_weight=.2 if args.loss_profile == "tool_extent" else 0.,
+        structured_tool_identity_weight=.2 if args.loss_profile == "tool_extent" else 0.,
     )
     oct_enface = args.model in ("oct_enface", "oct_native_enface")
     trainer = SegmentationTrainer(
@@ -185,7 +251,9 @@ def main() -> None:
             input_shape=(
                 tuple(args.augmentation_shape) if oct_enface else (512, 512)
             ),
-            input_channel_names=(tuple(dataset.projection_names) if oct_enface else None),
+            input_channel_names=(
+                tuple(getattr(dataset, "projection_names", ())) if oct_enface else None
+            ),
             encoder_learning_rate=args.encoder_learning_rate,
             head_learning_rate=args.head_learning_rate,
             early_stopping_patience=args.early_stopping_patience,
@@ -227,9 +295,18 @@ def main() -> None:
         run_metadata={
             "command": "train_segmentation.py",
             "seed": args.seed,
+            "training_mode": "all_data_fixed_epochs" if args.train_all else "development_split",
             "model": args.model,
             "segmentation_task": args.segmentation_task,
+            "split_mode": args.split_mode,
+            "validation_fraction": args.validation_fraction,
+            "loss_profile": args.loss_profile,
             "enface_model_variant": args.enface_model_variant if oct_enface else None,
+            "upstream_model": ({
+                "repository": FSGNet.upstream_repository,
+                "commit": FSGNet.upstream_commit,
+                "adaptations": "terminal sigmoid removed; multilabel logits and project deep supervision",
+            } if oct_enface and args.enface_model_variant == "fsg_net" else None),
             "augmentation_shape": list(args.augmentation_shape) if oct_enface else None,
             "deep_supervision_weights": list(deep_supervision_weights),
             "projection_preset": args.projection_preset if oct_enface else None,
@@ -257,7 +334,10 @@ def main() -> None:
             "maximum_sampling_weight": args.maximum_sampling_weight,
         },
     )
-    trainer.fit(train_loader, valid_loader, test_loader)
+    if args.train_all:
+        trainer.fit_fixed_epochs(train_loader)
+    else:
+        trainer.fit(train_loader, valid_loader, test_loader)
 
 
 if __name__ == "__main__":

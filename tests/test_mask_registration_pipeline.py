@@ -12,6 +12,7 @@ from fido_pipeline.mask_registration import (
     BilateralClassPresenceProcessor,
     BinaryUnionRepresentation,
     FinalDiceCandidateSelector,
+    FundusToolTipCropper,
     GeometricTestTimeAugmentation,
     MaskPair,
     MaskRegistrationPipeline,
@@ -21,6 +22,7 @@ from fido_pipeline.mask_registration import (
     NoRefinement,
     PassThroughMaskPairProcessor,
     RoMaTestTimeAugmentationProvider,
+    SemanticEndpointEvidenceFilter,
     TopFractionCorrespondenceFilter,
 )
 from fido_pipeline.mask_registration.baseclass import CorrespondenceProvider
@@ -85,11 +87,82 @@ def test_tta_provider_selects_median_and_maps_points_back() -> None:
     np.testing.assert_allclose(result.points_moving[0], expected)
 
 
+def test_fundus_tool_crop_restores_matches_to_full_coordinates() -> None:
+    fixed = np.zeros((1, 1024, 1024), np.float32)
+    moving = np.zeros((1, 512, 512), np.float32)
+    fixed[0, 400:430, 700:850] = 1
+    fixed[0, 414, 300] = 1  # disconnected predicted tip fragment
+    moving[0, 200:250, 300:350] = 1
+    pair = MaskPair(
+        fixed, moving, ("forceps",),
+        metadata={"active_class_indices": (0,)},
+    )
+
+    class RecordingMatcher(Matcher):
+        def __init__(self): self.fixed_shape = None
+        def match(self, fixed_image, moving_image):
+            self.fixed_shape = fixed_image.shape[:2]
+            points = np.array([[10, 20], [20, 20], [20, 30], [10, 30]], np.float32)
+            return MatchResult(points, points, np.ones(4, np.float32), "recording", 0)
+
+    matcher = RecordingMatcher()
+    provider = RoMaTestTimeAugmentationProvider(
+        representation=BinaryUnionRepresentation(moving_shape=(512, 512)),
+        augmentation=NoAugmentation(), turbo_matcher=matcher,
+        fixed_cropper=FundusToolTipCropper((512, 512)),
+    )
+    result = provider.provide(pair)
+    report = result.diagnostics["fundus_tool_tip_crop"]
+    assert matcher.fixed_shape == (512, 512)
+    assert report["applied"] and report["oct_cropped"] is False
+    assert report["tip_method"] == "all_tool_pixels_farthest_from_boundary_entry"
+    assert report["connectivity_used"] is False
+    # This synthetic component lies nearer the right image edge, so the
+    # boundary-entry side is its right end and the inferred tip is its left end.
+    assert report["entry_xy_full"][0] > report["tip_xy_full"][0]
+    assert report["tip_xy_full"] == (300, 414)
+    x0, y0, _, _ = report["crop_xyxy_full"]
+    np.testing.assert_allclose(result.points_fixed[0], [10 + x0, 20 + y0])
+    np.testing.assert_allclose(result.points_moving[0], [10, 20])
+
+
 def test_top_fraction_retains_highest_confidences() -> None:
     result = FixedCorrespondenceProvider().provide(mask_pair())
     filtered = TopFractionCorrespondenceFilter(.4, minimum_count=4).filter(result)
     assert len(filtered.confidence) == 4
     assert filtered.confidence.min() >= .6
+
+
+def test_semantic_endpoint_filter_uses_radius_and_same_class() -> None:
+    pair = mask_pair()
+    matches = MatchResult(
+        points_fixed=np.array([[5, 5], [12, 5], [5, 12], [12, 12], [30, 30]], np.float32),
+        points_moving=np.array([[3, 3], [7, 3], [3, 7], [7, 7], [15, 15]], np.float32),
+        confidence=np.ones(5, np.float32), method="fixed", runtime_ms=0,
+        diagnostics={"moving_shape": (16, 16)},
+    )
+    strict = SemanticEndpointEvidenceFilter(radius_px=0, minimum_count=4)
+    with pytest.raises(ValueError, match="retained only"):
+        strict.filter_for_pair(matches, pair)
+    tolerant = SemanticEndpointEvidenceFilter(radius_px=8, minimum_count=4)
+    result = tolerant.filter_for_pair(matches, pair)
+    report = result.diagnostics["endpoint_evidence_filter"]
+    assert report["radius_px"] == 8
+    assert report["retained_count"] >= 4
+
+
+def test_bilateral_processor_reports_tool_only_path() -> None:
+    pair = mask_pair()
+    fixed, moving = pair.fixed.copy(), pair.moving.copy()
+    fixed[0] = 0
+    moving[0] = 0
+    moving[1, 10:15, 10:15] = 1
+    tool_pair = MaskPair(fixed, moving, ("vessels", "forceps"))
+    result = BilateralClassPresenceProcessor(
+        threshold=.5, minimum_foreground_pixels=2,
+    ).process(tool_pair)
+    assert result.metadata["evidence_path"] == "tools_only"
+    assert result.metadata["identified_shared_tools"] == ("forceps",)
 
 
 def test_recipe_pipeline_and_separate_benchmark_record(tmp_path) -> None:

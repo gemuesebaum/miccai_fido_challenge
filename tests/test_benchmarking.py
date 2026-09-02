@@ -2,6 +2,7 @@ import json
 
 import numpy as np
 import pytest
+from types import SimpleNamespace
 
 from fido_pipeline.benchmarking import (
     BenchmarkRunAnalyzer,
@@ -9,8 +10,36 @@ from fido_pipeline.benchmarking import (
     JsonlBenchmarkRecorder,
     RecipeRegistry,
     select_case_ids,
+    ChallengePipelineBenchmarkRunner,
 )
 from fido_pipeline.benchmarking.hpo import MaskRegistrationHPO
+from test_fido_dataset import build_case
+
+
+def test_generic_pipeline_runner_records_queryable_case_outputs(tmp_path):
+    raw = tmp_path / "raw"; build_case(raw)
+
+    class Pipeline:
+        def predict(self, oct_volume, fundus_image):
+            return SimpleNamespace(
+                homography=np.eye(3), success=True, runtime_ms=12.,
+                diagnostics={"source": "fake"}, registration=None,
+            )
+
+    output = tmp_path / "benchmark"
+    summary = ChallengePipelineBenchmarkRunner(
+        Pipeline(), raw_root=raw, output_directory=output,
+        name="candidate", progress_interval=0,
+    ).run()
+    assert summary["case_count"] == 1
+    assert summary["mean_auc"] == 1
+    assert summary["failed_case_ids"] == []
+    assert (output / "cases.jsonl").is_file()
+    assert (output / "cases.csv").is_file()
+    assert (output / "failures.json").is_file()
+    analyzed = BenchmarkRunAnalyzer(output).summary("candidate")
+    assert analyzed["mean_fido_auc"] == 1
+    assert analyzed["pass_rate_20px"] == 1
 
 
 def record(case_id, recipe, error, *, runtime=1000, confidence=.8, dice=.9):

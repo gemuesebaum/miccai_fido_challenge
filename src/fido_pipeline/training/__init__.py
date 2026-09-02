@@ -23,6 +23,7 @@ from .run_analysis import FundusTrainingRunAnalyzer
 from .run_comparison import FundusTrainingRunComparator
 from .ensemble_evaluation import FundusEnsembleEvaluator
 from .oct_run_analysis import OCTTrainingRunAnalyzer
+from .specialist_pair_analysis import SpecialistTrainingPairAnalyzer
 from .oct_run_comparison import OCTTrainingRunComparator
 from .oct_mask_inspection import (
     OCTMaskInspectionResult, OCTMaskInspectionVisualizer, OCTTestMaskInspector,
@@ -43,7 +44,10 @@ from .fundus_visible_vessels import (
 )
 from .semantic_mask_cache import SemanticMaskCache, SemanticMaskCacheData
 from .sampling import presence_balanced_sampler
-from .splits import grouped_scenario_split, grouped_scenario_train_validation_test_split
+from .splits import (
+    grouped_scenario_split, grouped_scenario_train_validation_test_split,
+    hybrid_scenario_train_validation_test_split,
+)
 from .targets import OCTTarget, OCTTargetGenerator, OCTTargetStore
 from .trainer import SegmentationTrainer, TrainerConfiguration
 from .visualization import OCTTargetVisualizer
@@ -66,6 +70,7 @@ __all__ = [
     "FundusTrainingRunComparator", "FundusEnsembleEvaluator",
     "presence_balanced_sampler",
     "OCTTrainingRunAnalyzer", "OCTTrainingRunComparator",
+    "SpecialistTrainingPairAnalyzer",
     "OCTMaskInspectionResult", "OCTMaskInspectionVisualizer", "OCTTestMaskInspector",
     "OCTClassInspection", "OCTClassInspector", "OCTClassVisualizer",
     "OCTSemanticMappingConfiguration", "OCTSemanticMappingEstimator",
@@ -78,4 +83,5 @@ __all__ = [
     "OCTSegmentationInferenceEngine",
     "OCTSegmentationInferenceResult", "grouped_scenario_split",
     "grouped_scenario_train_validation_test_split",
+    "hybrid_scenario_train_validation_test_split",
 ]

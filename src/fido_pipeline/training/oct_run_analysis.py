@@ -14,7 +14,9 @@ from torch.nn import functional as F
 from .augmentation import apply_projection_mode
 from .datasets import InMemoryNativeOCTProjectionDataset, oct_projection_preset
 from .models import (
-    FundusHighResolutionConvNeXtUNet, FundusNNUNetV2,
+    FundusHighResolutionConvNeXtUNet, FundusHighResolutionToolUnionConvNeXtUNet,
+    FundusHighResolutionToolExtentConvNeXtUNet, FSGNet,
+    FundusNNUNetV2,
     OCTEnfaceConvNeXtUNet,
 )
 from .segmentation_inference import SegmentationInferenceEngine
@@ -211,6 +213,9 @@ class OCTTrainingRunAnalyzer:
         model_class = {
             "standard": OCTEnfaceConvNeXtUNet,
             "high_resolution": FundusHighResolutionConvNeXtUNet,
+            "high_resolution_tool_union": FundusHighResolutionToolUnionConvNeXtUNet,
+            "high_resolution_tool_extent": FundusHighResolutionToolExtentConvNeXtUNet,
+            "fsg_net": FSGNet,
             "nnunet_v2": FundusNNUNetV2,
         }.get(self.metadata.get("enface_model_variant", "standard"))
         if model_class is None:
@@ -218,7 +223,13 @@ class OCTTrainingRunAnalyzer:
                 f"unknown OCT en-face model variant: "
                 f"{self.metadata.get('enface_model_variant')}"
             )
-        self._model = model_class(len(checkpoint_names), pretrained=False)
+        arguments = {"pretrained": False}
+        if self.metadata.get("enface_model_variant") == "high_resolution_tool_extent":
+            arguments["tool_indices"] = tuple(
+                index for index, name in enumerate(checkpoint_names)
+                if name in {"forceps", "endoilluminator", "cannula"}
+            )
+        self._model = model_class(len(checkpoint_names), **arguments)
         self._model.load_state_dict(checkpoint["model"], strict=False)
         self._model.eval().to(self._device)
         shape = tuple(configuration.get("input_shape", (512, 512)))

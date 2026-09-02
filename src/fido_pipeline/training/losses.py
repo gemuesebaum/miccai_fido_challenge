@@ -39,11 +39,16 @@ class MultilabelSegmentationLoss(nn.Module):
         topk_bce_mix: float = 0.0,
         tool_indices: tuple[int, ...] = (),
         tool_identity_weight: float = 0.25,
+        tool_object_identity_weight: float = 0.0,
         tool_union_dice_weight: float = 0.25,
+        tool_union_bce_weight: float = 0.0,
         tool_separation_weight: float = 0.1,
         tool_separation_radius: int = 2,
         deep_supervision_weights: tuple[float, ...] = (1.0, 0.25, 0.0),
         auxiliary_cldice: bool = False,
+        structured_tool_extent_weight: float = 0.0,
+        structured_tool_boundary_weight: float = 0.0,
+        structured_tool_identity_weight: float = 0.0,
     ) -> None:
         super().__init__()
         self.register_buffer("class_weights", torch.tensor(class_weights, dtype=torch.float32))
@@ -63,7 +68,9 @@ class MultilabelSegmentationLoss(nn.Module):
         self.topk_bce_mix = float(topk_bce_mix)
         self.tool_indices = tuple(map(int, tool_indices))
         self.tool_identity_weight = float(tool_identity_weight)
+        self.tool_object_identity_weight = float(tool_object_identity_weight)
         self.tool_union_dice_weight = float(tool_union_dice_weight)
+        self.tool_union_bce_weight = float(tool_union_bce_weight)
         self.tool_separation_weight = float(tool_separation_weight)
         self.tool_separation_radius = int(tool_separation_radius)
         if len(set(self.tool_indices)) != len(self.tool_indices):
@@ -72,8 +79,13 @@ class MultilabelSegmentationLoss(nn.Module):
             raise ValueError("tool separation radius cannot be negative")
         self.deep_supervision_weights = tuple(map(float, deep_supervision_weights))
         self.auxiliary_cldice = bool(auxiliary_cldice)
+        self.structured_tool_extent_weight = float(structured_tool_extent_weight)
+        self.structured_tool_boundary_weight = float(structured_tool_boundary_weight)
+        self.structured_tool_identity_weight = float(structured_tool_identity_weight)
 
     def forward(self, logits, target, valid=None):
+        if isinstance(logits, dict):
+            return self._structured(logits, target, valid)
         if isinstance(logits, (tuple, list)):
             if len(logits) > len(self.deep_supervision_weights):
                 raise ValueError("not enough deep-supervision weights for model outputs")
@@ -98,6 +110,66 @@ class MultilabelSegmentationLoss(nn.Module):
             metrics["primary_loss"] = outputs[0][1][0].detach()
             return total, metrics
         return self._single(logits, target, valid)
+
+    def _structured(self, outputs, target, valid):
+        primary = outputs["logits"]
+        supervised = (primary, *tuple(outputs.get("deep_supervision", ())))
+        base_loss, metrics = self.forward(supervised, target, valid)
+        indices = torch.as_tensor(self.tool_indices, device=target.device)
+        tool_truth = target.index_select(1, indices)
+        union_truth = tool_truth.amax(dim=1, keepdim=True)
+        union_valid = (
+            torch.ones_like(union_truth) if valid is None else valid[:, :1]
+        )
+        extent_logits = outputs["tool_extent_logits"]
+        extent_bce = functional.binary_cross_entropy_with_logits(
+            extent_logits, union_truth, reduction="none",
+        )
+        extent_bce = (extent_bce * union_valid).sum() / union_valid.sum().clamp_min(1)
+        extent_probability = torch.sigmoid(extent_logits) * union_valid
+        intersection = (extent_probability * union_truth).sum()
+        denominator = extent_probability.sum() + union_truth.sum()
+        extent_dice = 1 - (2 * intersection + 1) / (denominator + 1)
+        extent_loss = extent_bce + extent_dice
+
+        true_boundary = self._boundary_strength(union_truth)
+        boundary_logits = outputs["tool_boundary_logits"]
+        boundary_bce_pixels = functional.binary_cross_entropy_with_logits(
+            boundary_logits, true_boundary, reduction="none",
+        )[union_valid > 0]
+        if boundary_bce_pixels.numel():
+            boundary_count = max(1, int(round(self.topk_fraction * boundary_bce_pixels.numel())))
+            boundary_bce = torch.topk(
+                boundary_bce_pixels, boundary_count, sorted=False,
+            ).values.mean()
+        else:
+            boundary_bce = primary.new_tensor(0.)
+        boundary_probability = torch.sigmoid(boundary_logits) * union_valid
+        boundary_intersection = (boundary_probability * true_boundary).sum()
+        boundary_denominator = boundary_probability.sum() + true_boundary.sum()
+        boundary_dice = 1 - (2 * boundary_intersection + 1) / (boundary_denominator + 1)
+        boundary_loss = boundary_bce + boundary_dice
+
+        identity_logits = outputs["tool_identity_logits"]
+        identity_target = tool_truth.argmax(dim=1)
+        foreground = union_truth[:, 0] > .5
+        identity_loss = (
+            functional.cross_entropy(identity_logits, identity_target, reduction="none")[foreground].mean()
+            if foreground.any() else primary.new_tensor(0.)
+        )
+        total = (
+            base_loss
+            + self.structured_tool_extent_weight * extent_loss
+            + self.structured_tool_boundary_weight * boundary_loss
+            + self.structured_tool_identity_weight * identity_loss
+        )
+        metrics.update({
+            "loss": total.detach(),
+            "structured_tool_extent_loss": extent_loss.detach(),
+            "structured_tool_boundary_loss": boundary_loss.detach(),
+            "structured_tool_identity_loss": identity_loss.detach(),
+        })
+        return total, metrics
 
     def _single(self, logits, target, valid=None, *, include_cldice=True):
         if logits.shape != target.shape:
@@ -161,6 +233,8 @@ class MultilabelSegmentationLoss(nn.Module):
             boundary_loss = 1 - (2 * boundary_intersection + 1) / (boundary_denominator + 1)
         tool_identity_loss = logits.new_tensor(0.0)
         tool_union_dice_loss = logits.new_tensor(0.0)
+        tool_union_bce_loss = logits.new_tensor(0.0)
+        tool_object_identity_loss = logits.new_tensor(0.0)
         tool_separation_loss = logits.new_tensor(0.0)
         if self.tool_indices:
             indices = torch.as_tensor(self.tool_indices, device=logits.device)
@@ -177,10 +251,40 @@ class MultilabelSegmentationLoss(nn.Module):
             if foreground_valid.any():
                 tool_identity_loss = identity_ce[foreground_valid].mean()
 
+            # Pool identity evidence over each labelled tool object/class. This
+            # explicitly discourages a single instrument from changing identity
+            # along its shaft when highlights interrupt its local appearance.
+            object_losses = []
+            for batch_index in range(logits.shape[0]):
+                for identity in range(tool_truth.shape[1]):
+                    object_pixels = tool_truth[batch_index, identity] > .5
+                    if object_pixels.any():
+                        pooled_logits = tool_logits[batch_index, :, object_pixels].mean(dim=1)
+                        object_losses.append(functional.cross_entropy(
+                            pooled_logits[None],
+                            torch.tensor([identity], device=logits.device),
+                        ))
+            if object_losses:
+                tool_object_identity_loss = torch.stack(object_losses).mean()
+
             predicted_union = 1 - torch.prod(1 - tool_probability.clamp(0, 1), dim=1)
             union_intersection = (predicted_union * tool_foreground).sum()
             union_denominator = predicted_union.sum() + tool_foreground.sum()
             tool_union_dice_loss = 1 - (2 * union_intersection + 1) / (union_denominator + 1)
+            union_valid = mask[:, 0]
+            # BCE on sigmoid probabilities is deliberately rejected by AMP.
+            # Convert the probabilistic OR to a stable float32 logit and use
+            # the autocast-safe logits formulation instead.
+            union_probability_fp32 = predicted_union.float().clamp(1e-6, 1 - 1e-6)
+            union_logits = torch.logit(union_probability_fp32)
+            union_bce_pixels = functional.binary_cross_entropy_with_logits(
+                union_logits, tool_foreground.float(), reduction="none",
+            )[union_valid > 0]
+            if union_bce_pixels.numel():
+                count = max(1, int(round(self.topk_fraction * union_bce_pixels.numel())))
+                tool_union_bce_loss = torch.topk(
+                    union_bce_pixels, count, sorted=False,
+                ).values.mean()
 
             # Penalize different tool identities not only when they overlap, but
             # also when they touch within the configured object-separation radius.
@@ -207,7 +311,9 @@ class MultilabelSegmentationLoss(nn.Module):
             + self.cldice_weight * cldice_loss
             + self.boundary_weight * boundary_loss
             + self.tool_identity_weight * tool_identity_loss
+            + self.tool_object_identity_weight * tool_object_identity_loss
             + self.tool_union_dice_weight * tool_union_dice_loss
+            + self.tool_union_bce_weight * tool_union_bce_loss
             + self.tool_separation_weight * tool_separation_loss
         )
         return total, {
@@ -217,7 +323,9 @@ class MultilabelSegmentationLoss(nn.Module):
             "cldice_loss": cldice_loss.detach(), "boundary_loss": boundary_loss.detach(),
             "dice_per_class": dice_per_class.detach(),
             "tool_identity_loss": tool_identity_loss.detach(),
+            "tool_object_identity_loss": tool_object_identity_loss.detach(),
             "tool_union_dice_loss": tool_union_dice_loss.detach(),
+            "tool_union_bce_loss": tool_union_bce_loss.detach(),
             "tool_separation_loss": tool_separation_loss.detach(),
         }
 

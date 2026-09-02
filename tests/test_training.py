@@ -12,7 +12,9 @@ from fido_pipeline.training import (
     ToolObjectConsistencyPostprocessor,
     SegmentationInferenceEngine,
     TrainingAugmentationAnalyzer, TargetSubsetDataset,
+    SpecialistTrainingPairAnalyzer,
     grouped_scenario_split, grouped_scenario_train_validation_test_split,
+    hybrid_scenario_train_validation_test_split,
 )
 from test_fido_dataset import build_case
 
@@ -163,6 +165,40 @@ def test_grouped_three_way_split_keeps_test_held_out():
     assert train == [0]
     assert valid == [1]
     assert test == [2]
+
+
+def test_hybrid_split_samples_validation_from_every_development_scenario():
+    case_ids = [
+        *(f"Scenario_01_{index:05d}" for index in range(10)),
+        *(f"Scenario_02_{index:05d}" for index in range(10)),
+        *(f"Scenario_10_{index:05d}" for index in range(4)),
+    ]
+    train, valid, test = hybrid_scenario_train_validation_test_split(
+        case_ids, test_scenarios=("Scenario_10",), validation_fraction=.2, seed=4,
+    )
+    assert len(train) == 16
+    assert len(valid) == 4
+    assert test == list(range(20, 24))
+    assert {case_ids[index].rsplit("_", 1)[0] for index in valid} == {
+        "Scenario_01", "Scenario_02",
+    }
+
+
+def test_specialist_explicit_case_ids_may_cross_stored_splits():
+    analyzer = object.__new__(SpecialistTrainingPairAnalyzer)
+    analyzer.vessel_metadata = {
+        "training_case_ids": ["Scenario_01_00001"],
+        "validation_case_ids": ["Scenario_02_00001"],
+        "test_case_ids": ["Scenario_10_00001"],
+    }
+    selected = analyzer._select_cases(
+        "test", 1, ["Scenario_01_00001", "Scenario_02_00001"], 0,
+    )
+    assert selected == ("Scenario_01_00001", "Scenario_02_00001")
+    sampled = analyzer._select_cases("all", 3, None, 0)
+    assert set(sampled) == {
+        "Scenario_01_00001", "Scenario_02_00001", "Scenario_10_00001",
+    }
 
 
 def test_fixed_and_learned_projection_shapes():
@@ -376,8 +412,25 @@ def test_structured_tool_losses_are_finite_and_backpropagate():
     assert torch.isfinite(loss)
     assert logits.grad is not None
     assert set(metrics) >= {
-        "tool_identity_loss", "tool_union_dice_loss", "tool_separation_loss",
+        "tool_identity_loss", "tool_object_identity_loss",
+        "tool_union_dice_loss", "tool_union_bce_loss", "tool_separation_loss",
     }
+
+
+def test_structured_tool_union_loss_is_safe_under_autocast():
+    torch = pytest.importorskip("torch")
+    logits = torch.randn(1, 4, 16, 16, requires_grad=True)
+    target = torch.zeros_like(logits)
+    target[:, 1, 2:12, 3:7] = 1
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        loss, metrics = MultilabelSegmentationLoss(
+            class_weights=(.25, 1., 1., 1.), vessel_cldice_weight=0.,
+            tool_indices=(1, 2, 3), tool_union_bce_weight=.2,
+            tool_object_identity_weight=.1,
+        )(logits, target)
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert torch.isfinite(metrics["tool_union_bce_loss"])
 
 
 def test_tool_object_consistency_assigns_one_identity_per_component():

@@ -13,6 +13,8 @@ import torch
 from .datasets import InMemoryNativeFundusDataset
 from .models import (
     FundusConvNeXtUNet, FundusHighResolutionConvNeXtUNet,
+    FundusHighResolutionToolUnionConvNeXtUNet,
+    FundusHighResolutionToolExtentConvNeXtUNet, FSGNet,
     FundusNNUNetV2, FundusNNUNetV2ClassRefine, FundusNNUNetV2VesselRest,
 )
 from .segmentation_inference import SegmentationInferenceEngine
@@ -218,12 +220,21 @@ class FundusTrainingRunAnalyzer:
         model_class = {
             "standard": FundusConvNeXtUNet,
             "high_resolution": FundusHighResolutionConvNeXtUNet,
+            "high_resolution_tool_union": FundusHighResolutionToolUnionConvNeXtUNet,
+            "high_resolution_tool_extent": FundusHighResolutionToolExtentConvNeXtUNet,
+            "fsg_net": FSGNet,
             "nnunet_v2_faithful": FundusNNUNetV2,
             "nnunet_modern": FundusNNUNetV2,
             "nnunet_modern_vessel_rest": FundusNNUNetV2VesselRest,
             "nnunet_modern_class_refine": FundusNNUNetV2ClassRefine,
         }.get(self.metadata.get("model_variant", "standard"), FundusConvNeXtUNet)
-        return model_class(classes, pretrained=False)
+        arguments = {"pretrained": False}
+        if self.metadata.get("model_variant") == "high_resolution_tool_extent":
+            arguments["tool_indices"] = tuple(
+                index for index, name in enumerate(self.class_names)
+                if name in {"forceps", "endoilluminator", "cannula"}
+            )
+        return model_class(classes, **arguments)
 
     def summary(self) -> dict:
         return {

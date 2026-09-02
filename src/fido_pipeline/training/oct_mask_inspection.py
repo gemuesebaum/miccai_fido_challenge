@@ -11,7 +11,10 @@ from torch.nn import functional as F
 
 from fido_pipeline.data import FidoDataset
 from .datasets import InMemoryNativeOCTProjectionDataset, oct_projection_preset
-from .models import FundusHighResolutionConvNeXtUNet, FundusNNUNetV2, OCTEnfaceConvNeXtUNet
+from .models import (
+    FundusHighResolutionConvNeXtUNet, FundusHighResolutionToolUnionConvNeXtUNet,
+    FundusNNUNetV2, OCTEnfaceConvNeXtUNet,
+)
 from .segmentation_inference import SegmentationInferenceEngine
 
 
@@ -56,6 +59,7 @@ class OCTTestMaskInspector:
         self.case_ids = tuple(ref.case_id for ref in references[:maximum_cases])
         model_type = {"standard": OCTEnfaceConvNeXtUNet,
                       "high_resolution": FundusHighResolutionConvNeXtUNet,
+                      "high_resolution_tool_union": FundusHighResolutionToolUnionConvNeXtUNet,
                       "nnunet_v2": FundusNNUNetV2}[self.metadata.get("enface_model_variant", "standard")]
         model = model_type(len(self.class_names), pretrained=False)
         model.load_state_dict(checkpoint["model"], strict=False)

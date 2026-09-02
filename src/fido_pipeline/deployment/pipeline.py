@@ -9,7 +9,7 @@ import numpy as np
 from fido_pipeline.mask_registration import MaskPair, MaskRegistrationPipeline
 
 from .baseclass import MaskProvider
-from .models import FidoPipelineResult
+from .models import FidoPipelineResult, MaskPrediction
 
 
 class FidoRegistrationPipeline:
@@ -35,32 +35,13 @@ class FidoRegistrationPipeline:
         fundus = oct_prediction = registration = None
         diagnostics = {"stage_runtime_ms": {}}
         try:
-            fundus = self.fundus_mask_provider.provide(fundus_image)
+            fundus, oct_prediction = self.segment(oct_volume, fundus_image)
             diagnostics["stage_runtime_ms"]["fundus_masks"] = fundus.runtime_ms
-            oct_prediction = self.oct_mask_provider.provide(oct_volume)
             diagnostics["stage_runtime_ms"]["oct_masks"] = oct_prediction.runtime_ms
-            if fundus.class_names != oct_prediction.class_names:
-                raise ValueError("mask providers must emit the same ordered classes")
-            pair = MaskPair(
-                fixed=fundus.probability, moving=oct_prediction.probability,
-                class_names=fundus.class_names,
-                metadata={
-                    "fixed_source_to_mask": fundus.source_to_mask,
-                    "moving_source_to_mask": oct_prediction.source_to_mask,
-                },
-            )
-            registration = self.registration_pipeline.register(pair)
+            result = self.register_masks(fundus, oct_prediction)
+            registration = result.registration
             diagnostics["stage_runtime_ms"]["mask_registration"] = registration.runtime_ms
-            # Registration maps OCT-mask pixels to fundus-mask pixels. Convert
-            # the official unit-square OCT coordinates directly to source RGB pixels.
-            mask_h = self._valid_homography(registration.homography)
-            homography = (
-                np.linalg.inv(fundus.source_to_mask)
-                @ mask_h
-                @ oct_prediction.source_to_mask
-            )
-            homography = self._valid_homography(homography)
-            success = bool(registration.success)
+            homography, success = result.homography, result.success
         except Exception as error:
             homography = self.fallback_homography.copy()
             success = False
@@ -71,6 +52,52 @@ class FidoRegistrationPipeline:
             homography=homography, success=success, runtime_ms=total,
             fundus_mask=fundus, oct_mask=oct_prediction,
             registration=registration, diagnostics=diagnostics,
+        )
+
+    def segment(
+        self, oct_volume: np.ndarray, fundus_image: np.ndarray,
+    ) -> tuple[MaskPrediction, MaskPrediction]:
+        """Run segmentation only, allowing interactive registration experiments."""
+        fundus = self.fundus_mask_provider.provide(fundus_image)
+        oct_prediction = self.oct_mask_provider.provide(oct_volume)
+        if fundus.class_names != oct_prediction.class_names:
+            raise ValueError("mask providers must emit the same ordered classes")
+        return fundus, oct_prediction
+
+    def register_masks(
+        self, fundus: MaskPrediction, oct_prediction: MaskPrediction,
+    ) -> FidoPipelineResult:
+        """Register already-computed masks without rerunning either segmenter."""
+        if fundus.class_names != oct_prediction.class_names:
+            raise ValueError("mask providers must emit the same ordered classes")
+        started = perf_counter()
+        pair = MaskPair(
+            # Registration must consume the exact thresholded, object-consistent
+            # semantic masks shown to the user. Raw independent sigmoid channels
+            # may overlap, making a pixel displayed as endoilluminator appear in
+            # the cannula probability map used by the tip finder.
+            fixed=fundus.mask.astype(np.float32),
+            moving=oct_prediction.mask.astype(np.float32),
+            class_names=fundus.class_names,
+            metadata={
+                "fixed_source_to_mask": fundus.source_to_mask,
+                "moving_source_to_mask": oct_prediction.source_to_mask,
+                "registration_mask_source": "thresholded_object_consistent_masks",
+            },
+        )
+        registration = self.registration_pipeline.register(pair)
+        mask_h = self._valid_homography(registration.homography)
+        homography = self._valid_homography(
+            np.linalg.inv(fundus.source_to_mask) @ mask_h @ oct_prediction.source_to_mask
+        )
+        return FidoPipelineResult(
+            homography=homography,
+            success=bool(registration.success),
+            runtime_ms=(perf_counter() - started) * 1000,
+            fundus_mask=fundus,
+            oct_mask=oct_prediction,
+            registration=registration,
+            diagnostics={"segmentation_reused": True},
         )
 
     def infer(self, oct_volume: np.ndarray, fundus_image: np.ndarray) -> np.ndarray:

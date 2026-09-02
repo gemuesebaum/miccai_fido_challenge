@@ -15,10 +15,13 @@ from fido_pipeline.training import (
     InMemoryNativeFundusDataset, MONAIFundusPatchDataset,
     MultilabelSegmentationLoss, SegmentationTrainer, TrainerConfiguration,
     TargetSubsetDataset, grouped_scenario_train_validation_test_split,
+    hybrid_scenario_train_validation_test_split,
     SHARED_GEOMETRY,
 )
 from fido_pipeline.training.models import (
     FundusConvNeXtUNet, FundusHighResolutionConvNeXtUNet,
+    FundusHighResolutionToolUnionConvNeXtUNet,
+    FundusHighResolutionToolExtentConvNeXtUNet, FSGNet,
     FundusNNUNetV2, FundusNNUNetV2ClassRefine,
     FundusNNUNetV2VesselRest,
 )
@@ -65,6 +68,12 @@ def main() -> None:
     parser.add_argument("--vessel-cldice-weight", type=float, default=0.1)
     parser.add_argument("--vessel-boundary-weight", type=float, default=0.0)
     parser.add_argument("--segmentation-task", choices=("all", "tools", "vessels"), default="all")
+    parser.add_argument("--split-mode", choices=("scenario", "hybrid"), default="scenario")
+    parser.add_argument("--validation-fraction", type=float, default=.15)
+    parser.add_argument(
+        "--loss-profile", choices=("control", "object_union", "tool_extent"),
+        default="control",
+    )
     parser.add_argument("--spatial-strategy", choices=("sliding", "full"), default="sliding")
     parser.add_argument(
         "--sampling-regime", choices=("random", "weighted", "structured"),
@@ -76,6 +85,8 @@ def main() -> None:
         "--model-variant",
         choices=(
             "standard", "high_resolution", "nnunet_v2_faithful",
+            "high_resolution_tool_union",
+            "high_resolution_tool_extent", "fsg_net",
             "nnunet_modern", "nnunet_modern_vessel_rest",
             "nnunet_modern_class_refine",
         ),
@@ -117,6 +128,10 @@ def main() -> None:
         if not args.validation_scenarios or not args.test_scenarios:
             parser.error("validation and test scenarios are required unless --train-all is used")
         train_indices, validation_indices, test_indices = (
+            hybrid_scenario_train_validation_test_split(
+                dataset.case_ids, test_scenarios=args.test_scenarios,
+                validation_fraction=args.validation_fraction, seed=args.seed,
+            ) if args.split_mode == "hybrid" else
             grouped_scenario_train_validation_test_split(
                 dataset.case_ids,
                 validation_scenarios=args.validation_scenarios,
@@ -158,15 +173,29 @@ def main() -> None:
     model_class = {
         "standard": FundusConvNeXtUNet,
         "high_resolution": FundusHighResolutionConvNeXtUNet,
+        "high_resolution_tool_union": FundusHighResolutionToolUnionConvNeXtUNet,
+        "high_resolution_tool_extent": FundusHighResolutionToolExtentConvNeXtUNet,
+        "fsg_net": FSGNet,
         "nnunet_v2_faithful": FundusNNUNetV2,
         "nnunet_modern": FundusNNUNetV2,
         "nnunet_modern_vessel_rest": FundusNNUNetV2VesselRest,
         "nnunet_modern_class_refine": FundusNNUNetV2ClassRefine,
     }[args.model_variant]
-    model = model_class(len(dataset.class_names), pretrained=not args.no_pretrained)
+    tool_indices = tuple(
+        dataset.class_names.index(name)
+        for name in ("forceps", "endoilluminator", "cannula")
+        if name in dataset.class_names
+    )
+    model_arguments = dict(pretrained=not args.no_pretrained)
+    if args.model_variant in ("high_resolution_tool_union", "high_resolution_tool_extent"):
+        if args.segmentation_task != "tools":
+            parser.error(f"{args.model_variant} is only valid for the tools task")
+        model_arguments["tool_indices"] = tool_indices
+    model = model_class(len(dataset.class_names), **model_arguments)
     deep_supervision_weights = (
         (8 / 15, 4 / 15, 2 / 15, 1 / 15, 0.)
         if args.model_variant.startswith("nnunet")
+        else (1., .5, .25) if args.model_variant == "fsg_net"
         else ((1., .5, .25, .125, .0625) if args.model_variant != "standard" else (1., .5, .25))
     )
     canonical_weights = dict(zip(
@@ -177,12 +206,30 @@ def main() -> None:
     loss = MultilabelSegmentationLoss(
         class_weights=selected_weights,
         vessel_index=dataset.class_names.index("vessels") if has_vessels else 0,
-        vessel_cldice_weight=args.vessel_cldice_weight if has_vessels else 0.,
-        vessel_boundary_weight=args.vessel_boundary_weight,
-        topk_bce_mix=0.,
-        tool_indices=(),
+        vessel_cldice_weight=(
+            max(args.vessel_cldice_weight, .2)
+            if has_vessels and args.loss_profile == "object_union"
+            else args.vessel_cldice_weight if has_vessels else 0.
+        ),
+        vessel_boundary_weight=(
+            max(args.vessel_boundary_weight, .1)
+            if has_vessels and args.loss_profile == "object_union"
+            else args.vessel_boundary_weight
+        ),
+        topk_bce_mix=.2 if args.loss_profile == "object_union" else 0.,
+        tool_indices=(
+            tool_indices if args.loss_profile in ("object_union", "tool_extent") else ()
+        ),
+        tool_identity_weight=.1 if args.loss_profile == "object_union" else 0.,
+        tool_object_identity_weight=.1 if args.loss_profile == "object_union" else 0.,
+        tool_union_dice_weight=.35 if args.loss_profile == "object_union" else 0.,
+        tool_union_bce_weight=.2 if args.loss_profile == "object_union" else 0.,
+        tool_separation_weight=0.,
         deep_supervision_weights=deep_supervision_weights,
         auxiliary_cldice=False,
+        structured_tool_extent_weight=.4 if args.loss_profile == "tool_extent" else 0.,
+        structured_tool_boundary_weight=.2 if args.loss_profile == "tool_extent" else 0.,
+        structured_tool_identity_weight=.2 if args.loss_profile == "tool_extent" else 0.,
     )
     trainer = SegmentationTrainer(
         model, loss,
@@ -218,6 +265,14 @@ def main() -> None:
                 f"fundus_{args.model_variant}"
             ),
             "model_variant": args.model_variant,
+            "upstream_model": ({
+                "repository": FSGNet.upstream_repository,
+                "commit": FSGNet.upstream_commit,
+                "adaptations": "terminal sigmoid removed; multilabel logits and project deep supervision",
+            } if args.model_variant == "fsg_net" else None),
+            "split_mode": args.split_mode,
+            "validation_fraction": args.validation_fraction,
+            "loss_profile": args.loss_profile,
             "segmentation_task": args.segmentation_task,
             "spatial_strategy": effective_spatial_strategy,
             "preserve_full_frame": args.segmentation_task == "tools",

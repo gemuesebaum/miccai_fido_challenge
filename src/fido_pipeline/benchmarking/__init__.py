@@ -2,6 +2,7 @@ from .analysis import BenchmarkRunAnalyzer, load_records
 from .comparison import BenchmarkRunComparator
 from .hpo import MaskRegistrationHPO
 from .models import BenchmarkCase, segmented_benchmark_case
+from .pipeline_runner import ChallengePipelineBenchmarkRunner
 from .recorder import JsonlBenchmarkRecorder, json_safe
 from .recipes import RecipeRegistry, RecipeSpecification, resolve_device
 from .runner import RecipeBenchmarkRunner, environment_metadata
@@ -12,4 +13,5 @@ __all__ = [
     "JsonlBenchmarkRecorder", "MaskRegistrationHPO", "RecipeBenchmarkRunner", "RecipeRegistry",
     "RecipeSpecification", "environment_metadata", "json_safe", "load_records",
     "resolve_device", "segmented_benchmark_case", "select_benchmark_subset", "select_case_ids",
+    "ChallengePipelineBenchmarkRunner",
 ]

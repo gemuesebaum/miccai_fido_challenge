@@ -24,13 +24,46 @@ class MeanProbabilityMerger(ProbabilityMerger):
         return np.mean(np.stack(probabilities), axis=0, dtype=np.float32)
 
 
+class CompositeMaskProvider(MaskProvider):
+    """Merge canonical predictions from disjoint specialist providers."""
+
+    def __init__(self, providers: Sequence[MaskProvider]) -> None:
+        if len(providers) < 2:
+            raise ValueError("a composite provider requires at least two specialists")
+        self.providers = tuple(providers)
+
+    def provide(self, source: np.ndarray) -> MaskPrediction:
+        started = perf_counter()
+        predictions = tuple(provider.provide(source) for provider in self.providers)
+        reference = predictions[0]
+        if any(item.class_names != reference.class_names for item in predictions[1:]):
+            raise ValueError("specialist providers must emit the same canonical classes")
+        if any(item.probability.shape != reference.probability.shape for item in predictions[1:]):
+            raise ValueError("specialist providers must emit the same spatial shape")
+        if any(not np.allclose(item.source_to_mask, reference.source_to_mask) for item in predictions[1:]):
+            raise ValueError("specialist providers disagree about source-to-mask geometry")
+        probability = np.maximum.reduce([item.probability for item in predictions])
+        mask = np.logical_or.reduce([item.mask for item in predictions])
+        return MaskPrediction(
+            probability=probability, mask=mask,
+            class_names=reference.class_names,
+            source_to_mask=reference.source_to_mask,
+            runtime_ms=(perf_counter() - started) * 1000,
+            diagnostics={
+                "specialist_count": len(predictions),
+                "specialists": [item.diagnostics for item in predictions],
+            },
+        )
+
+
 class TorchSegmentationPredictor(ProbabilityPredictor):
     """Thin adapter around the existing native-resolution inference engine."""
 
     def __init__(
         self, model, *, device="auto", roi_size=None, overlap=.5,
-        window_batch_size=4, tta="none",
+        window_batch_size=4, tta="none", input_shape=None,
     ) -> None:
+        self.input_shape = None if input_shape is None else tuple(map(int, input_shape))
         from fido_pipeline.training import SegmentationInferenceEngine
         self.engine = SegmentationInferenceEngine(
             model, device=device, roi_size=roi_size, overlap=overlap,
@@ -38,7 +71,14 @@ class TorchSegmentationPredictor(ProbabilityPredictor):
         )
 
     def predict_probability(self, image: np.ndarray) -> np.ndarray:
-        return self.engine.predict(image, object_consistency=False).raw_probability
+        prepared = np.asarray(image, dtype=np.float32)
+        if self.input_shape is not None and prepared.shape[-2:] != self.input_shape:
+            height, width = self.input_shape
+            prepared = np.stack([
+                cv2.resize(channel, (width, height), interpolation=cv2.INTER_LINEAR)
+                for channel in prepared
+            ]).astype(np.float32)
+        return self.engine.predict(prepared, object_consistency=False).raw_probability
 
 
 class SemanticMaskProvider(MaskProvider):

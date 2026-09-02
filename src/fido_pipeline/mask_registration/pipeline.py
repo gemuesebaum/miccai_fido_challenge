@@ -37,8 +37,11 @@ class MaskRegistrationPipeline:
             filtered = correspondences
             filter_times = []
             for stage in self.recipe.correspondence_filters:
-                filtered, elapsed = self._timed(stage.filter, filtered)
-                filter_times.append({"filter": type(stage).__name__, "runtime_ms": elapsed})
+                filtered, elapsed = self._timed(stage.filter_for_pair, filtered, processed)
+                filter_times.append({
+                    "filter": type(stage).__name__, "runtime_ms": elapsed,
+                    "output_count": len(filtered.confidence),
+                })
             diagnostics["correspondence_filters"] = filter_times
             initial, elapsed = self._timed(
                 self.recipe.homography_estimator.estimate, filtered

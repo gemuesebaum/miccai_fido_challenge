@@ -1,13 +1,21 @@
 from .augmentation import GeometricTestTimeAugmentation, NoAugmentation
+from .adaptive import (
+    RegistrationEvidence, RegistrationEvidenceAnalyzer, RegistrationPlan,
+    RegistrationTrace, RegistrationTraceVisualizer,
+    RuleBasedMaskRegistrationPipeline, ToolBlob,
+    VesselFirstRegistrationPolicy,
+)
 from .baseclass import (
     CandidateSelector, CorrespondenceFilter, CorrespondenceProvider,
     FallbackPolicy, InitialHomographyProvider, MaskHomographyRefiner,
     MaskPairProcessor, MaskRepresentationBuilder, TestTimeAugmentation,
 )
-from .correspondence import MedianConfidenceSelector, RoMaTestTimeAugmentationProvider
+from .correspondence import (
+    FundusToolTipCropper, MedianConfidenceSelector, RoMaTestTimeAugmentationProvider,
+)
 from .filters import (
     CorrespondenceFilterChain, PassThroughCorrespondenceFilter,
-    TopFractionCorrespondenceFilter,
+    SemanticEndpointEvidenceFilter, TopFractionCorrespondenceFilter,
 )
 from .gating import FinalDiceCandidateSelector, NeverFallback, QualityThresholdFallback
 from .models import (

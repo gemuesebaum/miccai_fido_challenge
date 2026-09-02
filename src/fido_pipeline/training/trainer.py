@@ -226,6 +226,20 @@ class SegmentationTrainer:
         except Exception:
             self.monitor.finish(status="failed", epochs=len(history), best_score=best)
             raise
+        final_epoch = int(history[-1]["epoch"]) - 1
+        if self.ema_model is not None:
+            self._checkpoint("final_ema.pt", final_epoch, history, model_variant="ema")
+            # Backward-compatible alias without serializing the same large
+            # state dict twice on quota-constrained cluster filesystems.
+            self._checkpoint_alias("final_ema.pt", "final.pt")
+        else:
+            self._checkpoint("final_ema.pt", final_epoch, history, model_variant="standard")
+            self._checkpoint_alias("final_ema.pt", "final.pt")
+        print(
+            "Final checkpoints: best.pt (validation-selected), "
+            f"final_ema.pt (epoch {final_epoch + 1})",
+            flush=True,
+        )
         test_metrics = None
         calibrated_thresholds = None
         if self.configuration.calibrate_validation_thresholds:
@@ -234,8 +248,6 @@ class SegmentationTrainer:
             )
             self.model.load_state_dict(checkpoint["model"])
             calibrated_thresholds = self._calibrate_thresholds(validation_loader)
-            checkpoint["class_thresholds"] = calibrated_thresholds["threshold_by_class"]
-            self._atomic_torch_save(checkpoint, self.output / "best.pt")
             (self.output / "thresholds.json").write_text(
                 json.dumps(calibrated_thresholds, indent=2) + "\n", encoding="utf-8",
             )
@@ -271,6 +283,37 @@ class SegmentationTrainer:
                 f"loss {primary['loss']:.4f} dice {primary['mean_dice']:.4f} "
                 f"vessel {vessel_dice:.4f} | details: {self.output / 'test.json'}",
                 flush=True,
+            )
+            checkpoint_comparison = {}
+            for name in ("best.pt", "final_ema.pt"):
+                destination = self.output / name
+                if not destination.is_file():
+                    continue
+                try:
+                    candidate = torch.load(
+                        destination, map_location=self.device, weights_only=False,
+                    )
+                except Exception as error:
+                    checkpoint_comparison[name] = {
+                        "error": f"{type(error).__name__}: {error}",
+                    }
+                    print(f"WARNING: cannot evaluate {destination}: {error}", flush=True)
+                    continue
+                self.model.load_state_dict(candidate["model"])
+                candidate_modes = {
+                    mode: self._epoch(test_loader, training=False, projection_mode=mode)
+                    for mode in self.validation_projection_modes
+                }
+                checkpoint_comparison[name] = {
+                    "epoch": int(candidate["epoch"]),
+                    "model_variant": candidate.get("model_variant", "standard"),
+                    "class_thresholds": candidate.get("class_thresholds", {}),
+                    "primary_mode": self.validation_projection_modes[0],
+                    "metrics": candidate_modes[self.validation_projection_modes[0]],
+                    "projection_modes": candidate_modes,
+                }
+            (self.output / "test_checkpoint_comparison.json").write_text(
+                json.dumps(checkpoint_comparison, indent=2) + "\n", encoding="utf-8",
             )
         self.monitor.finish(
             status=status, epochs=len(history), best_score=best, test_metrics=test_metrics,
@@ -319,7 +362,18 @@ class SegmentationTrainer:
                     json.dumps(history, indent=2) + "\n", encoding="utf-8",
                 )
             variant = "ema" if self.ema_model is not None else "standard"
-            self._checkpoint("final.pt", self.configuration.epochs - 1, history, model_variant=variant)
+            if self.ema_model is not None:
+                self._checkpoint(
+                    "final_ema.pt", self.configuration.epochs - 1, history,
+                    model_variant="ema",
+                )
+                self._checkpoint_alias("final_ema.pt", "final.pt")
+            else:
+                self._checkpoint(
+                    "final_ema.pt", self.configuration.epochs - 1, history,
+                    model_variant="standard",
+                )
+                self._checkpoint_alias("final_ema.pt", "final.pt")
             self.monitor.finish(
                 status="complete", epochs=len(history), best_score=best_train_score,
             )
@@ -364,7 +418,10 @@ class SegmentationTrainer:
                 logits = self._predict(active_model, source, training=training)
                 loss, metrics = self.loss(logits, target, valid)
                 with torch.no_grad():
-                    primary_logits = logits[0] if isinstance(logits, (tuple, list)) else logits
+                    primary_logits = (
+                        logits["logits"] if isinstance(logits, dict)
+                        else logits[0] if isinstance(logits, (tuple, list)) else logits
+                    )
                     prediction = torch.sigmoid(primary_logits) >= self.configuration.hard_dice_threshold
                     truth = target >= 0.5
                     included = valid >= 0.5
@@ -558,3 +615,12 @@ class SegmentationTrainer:
             os.replace(temporary, destination)
         finally:
             temporary.unlink(missing_ok=True)
+
+    def _checkpoint_alias(self, source_name: str, destination_name: str) -> None:
+        """Atomically hard-link a compatibility name without duplicating weights."""
+        source = self.output / source_name
+        destination = self.output / destination_name
+        temporary = self.output / f".{destination_name}.link"
+        temporary.unlink(missing_ok=True)
+        os.link(source, temporary)
+        os.replace(temporary, destination)

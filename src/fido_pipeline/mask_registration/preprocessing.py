@@ -82,11 +82,31 @@ class BilateralClassPresenceProcessor(MaskPairProcessor):
             }
             for index, name in enumerate(pair.class_names)
         }
+        retained_names = tuple(pair.class_names[index] for index in active)
+        retained_tools = tuple(
+            name for name in retained_names
+            if name in {"forceps", "endoilluminator", "cannula"}
+        )
+        vessels_retained = "vessels" in retained_names
+        if vessels_retained and retained_tools:
+            evidence_path = "vessels_and_tools"
+        elif vessels_retained:
+            evidence_path = "vessels_only"
+        elif retained_tools:
+            evidence_path = "tools_only"
+        else:
+            evidence_path = "other_shared_classes_only"
         metadata = {
             **pair.metadata,
             "active_class_indices": tuple(map(int, active)),
             "bilateral_class_presence": presence,
             "bilateral_threshold": self.threshold,
             "bilateral_minimum_foreground_pixels": self.minimum_foreground_pixels,
+            "evidence_path": evidence_path,
+            "retained_class_names": retained_names,
+            "identified_shared_tools": retained_tools,
+            "evidence_decision": (
+                f"Using {', '.join(retained_names)} for RoMa; path={evidence_path}."
+            ),
         }
         return pair.updated(fixed=fixed, moving=moving, metadata=metadata)

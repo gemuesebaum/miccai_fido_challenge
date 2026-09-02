@@ -10,6 +10,8 @@ import torch
 from fido_pipeline.benchmarking import RecipeRegistry
 from fido_pipeline.training.models import (
     FundusConvNeXtUNet, FundusHighResolutionConvNeXtUNet,
+    FundusHighResolutionToolUnionConvNeXtUNet,
+    FundusHighResolutionToolExtentConvNeXtUNet, FSGNet,
     FundusNNUNetV2, FundusNNUNetV2ClassRefine, FundusNNUNetV2VesselRest,
     OCTEnfaceConvNeXtUNet,
 )
@@ -17,7 +19,7 @@ from fido_pipeline.training.datasets import oct_projection_specs_from_names
 
 from .pipeline import FidoRegistrationPipeline
 from .preprocessing import FundusPreprocessor, OCTProjectionPreprocessor
-from .providers import SemanticMaskProvider, TorchSegmentationPredictor
+from .providers import CompositeMaskProvider, SemanticMaskProvider, TorchSegmentationPredictor
 
 
 DEFAULT_CLASSES = ("vessels", "ilm", "forceps", "endoilluminator", "cannula")
@@ -29,11 +31,17 @@ class SubmissionPipelineFactory:
     ARCHITECTURES = {
         "fundus_standard": FundusConvNeXtUNet,
         "fundus_high_resolution": FundusHighResolutionConvNeXtUNet,
+        "fundus_high_resolution_tool_union": FundusHighResolutionToolUnionConvNeXtUNet,
+        "fundus_high_resolution_tool_extent": FundusHighResolutionToolExtentConvNeXtUNet,
+        "fundus_fsg_net": FSGNet,
         "fundus_nnunet_v2": FundusNNUNetV2,
         "fundus_nnunet_v2_vessel_rest": FundusNNUNetV2VesselRest,
         "fundus_nnunet_v2_class_refine": FundusNNUNetV2ClassRefine,
         "oct_legacy_square": OCTEnfaceConvNeXtUNet,
         "oct_high_resolution": FundusHighResolutionConvNeXtUNet,
+        "oct_high_resolution_tool_union": FundusHighResolutionToolUnionConvNeXtUNet,
+        "oct_high_resolution_tool_extent": FundusHighResolutionToolExtentConvNeXtUNet,
+        "oct_fsg_net": FSGNet,
         "oct_nnunet_v2": FundusNNUNetV2,
     }
 
@@ -87,6 +95,32 @@ class SubmissionPipelineFactory:
         self, model_specs, *, preprocessor, output_classes, output_shape,
         class_mapping, source_to_mask, tta,
     ):
+        groups: dict[tuple[str, ...], list[dict]] = {}
+        for specification in model_specs:
+            groups.setdefault(tuple(specification["class_names"]), []).append(specification)
+        if len(groups) == 1:
+            return self._homogeneous_provider(
+                model_specs, preprocessor=preprocessor,
+                output_classes=output_classes, output_shape=output_shape,
+                class_mapping=class_mapping, source_to_mask=source_to_mask, tta=tta,
+            )
+        specialists = []
+        for names, specifications in groups.items():
+            mapping = (
+                {name: class_mapping[name] for name in names if name in class_mapping}
+                if class_mapping else {name: name for name in names}
+            )
+            specialists.append(self._homogeneous_provider(
+                specifications, preprocessor=preprocessor,
+                output_classes=output_classes, output_shape=output_shape,
+                class_mapping=mapping, source_to_mask=source_to_mask, tta=tta,
+            ))
+        return CompositeMaskProvider(specialists)
+
+    def _homogeneous_provider(
+        self, model_specs, *, preprocessor, output_classes, output_shape,
+        class_mapping, source_to_mask, tta,
+    ):
         predictors = []
         class_names = None
         thresholds = None
@@ -102,7 +136,13 @@ class SubmissionPipelineFactory:
                 model_type = self.ARCHITECTURES[architecture]
             except KeyError as error:
                 raise ValueError(f"unknown deployed architecture: {architecture}") from error
-            model = model_type(len(names), pretrained=False)
+            model_arguments = {"pretrained": False}
+            if architecture.endswith("high_resolution_tool_extent"):
+                model_arguments["tool_indices"] = tuple(
+                    index for index, name in enumerate(names)
+                    if name in {"forceps", "endoilluminator", "cannula"}
+                )
+            model = model_type(len(names), **model_arguments)
             model.load_state_dict(specification["state_dict"], strict=True)
             roi_size = specification.get("roi_size") or output_shape
             predictors.append(TorchSegmentationPredictor(
@@ -111,10 +151,21 @@ class SubmissionPipelineFactory:
                 overlap=float(specification.get("overlap", .5)),
                 window_batch_size=int(specification.get("window_batch_size", 4)),
                 tta=tta,
+                # OCT specialists were trained after deterministic square
+                # resampling. Fundus sliding-window models must instead retain
+                # the full native frame and are therefore left unresized.
+                input_shape=(
+                    (specification.get("input_shape") or output_shape)
+                    if isinstance(preprocessor, OCTProjectionPreprocessor) else None
+                ),
             ))
         if class_names is None:
             raise ValueError("empty model ensemble")
-        tool_classes = tuple(name for name in ("forceps", "endoilluminator", "cannula") if name in output_classes)
+        mapped_outputs = set((class_mapping or {}).values()) if class_mapping else set(class_names)
+        tool_classes = tuple(
+            name for name in ("forceps", "endoilluminator", "cannula")
+            if name in output_classes and name in mapped_outputs
+        )
         return SemanticMaskProvider(
             preprocessor=preprocessor, predictors=predictors,
             class_names=class_names, output_class_names=output_classes,
