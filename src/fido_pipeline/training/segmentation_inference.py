@@ -8,7 +8,7 @@ from typing import Literal, Mapping
 import numpy as np
 import torch
 
-from .tool_consistency import ToolObjectConsistencyPostprocessor
+from .tool_consistency import ToolConsistencyDiagnostics, ToolObjectConsistencyPostprocessor
 
 
 TTAMode = Literal["none", "horizontal", "flip4"]
@@ -22,6 +22,11 @@ class SegmentationPrediction:
     mask: np.ndarray
     tta: TTAMode
     object_consistency: bool
+    keep_largest_component: bool = False
+    tool_diagnostics: ToolConsistencyDiagnostics | None = None
+    # Thresholded straight off raw_probability, before any postprocessing --
+    # lets callers show a before/after comparison whenever postprocessing ran.
+    raw_mask: np.ndarray | None = None
 
 
 class SegmentationInferenceEngine:
@@ -59,7 +64,10 @@ class SegmentationInferenceEngine:
             raise ValueError("tta must be none, horizontal, or flip4")
 
     @torch.inference_mode()
-    def predict(self, image: np.ndarray | torch.Tensor, *, object_consistency=True):
+    def predict(
+        self, image: np.ndarray | torch.Tensor, *,
+        object_consistency: bool = True, keep_largest_component: bool = False,
+    ):
         source = torch.as_tensor(image, dtype=torch.float32, device=self.device)
         if source.ndim == 3:
             source = source[None]
@@ -78,12 +86,19 @@ class SegmentationInferenceEngine:
             predictions.append(torch.flip(probability, dimensions) if dimensions else probability)
         raw = torch.stack(predictions).mean(0)[0].float().cpu().numpy()
         probability = raw
-        applied = bool(object_consistency and self.postprocessor is not None)
-        if applied:
-            probability = self.postprocessor(raw)
+        tool_diagnostics = None
+        consistency_applied = bool(object_consistency and self.postprocessor is not None)
+        largest_component_applied = bool(keep_largest_component and self.postprocessor is not None)
+        if consistency_applied or largest_component_applied:
+            probability, tool_diagnostics = self.postprocessor(
+                raw, object_consistency=consistency_applied,
+                keep_largest_component=largest_component_applied,
+                return_diagnostics=True,
+            )
         thresholds = self._threshold_array(probability.shape[0])
+        raw_mask = raw >= thresholds[:, None, None]
         mask = probability >= thresholds[:, None, None]
-        if applied:
+        if consistency_applied:
             # The postprocessor already committed each unionized pixel to one
             # tool identity (zeroing every other channel there). Re-thresholding
             # a resolved pixel against that class's own calibrated bar punches
@@ -95,7 +110,10 @@ class SegmentationInferenceEngine:
         return SegmentationPrediction(
             raw_probability=raw, probability=probability,
             mask=mask,
-            tta=self.tta, object_consistency=applied,
+            tta=self.tta, object_consistency=consistency_applied,
+            keep_largest_component=largest_component_applied,
+            tool_diagnostics=tool_diagnostics,
+            raw_mask=raw_mask,
         )
 
     def _activate(self, logits):

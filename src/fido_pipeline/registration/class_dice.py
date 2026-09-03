@@ -12,6 +12,47 @@ from numpy.typing import NDArray
 from .baseclass import RegistrationResult, TransformRefiner
 
 
+def _squareness_penalty(points):
+    """Scale-invariant right-angle prior on a closed 4-point quad.
+
+    ``points`` are 4 corners in order (TL/TR/BR/BL winding). A simple
+    quadrilateral with 4 right angles is necessarily a rectangle, so
+    penalizing the cosine of the angle between each pair of consecutive
+    edges discourages shear/skew into a parallelogram without constraining
+    size or aspect ratio at all. Shared by every homography refiner in this
+    package that wants an optional squareness prior.
+    """
+    edges = points.roll(-1, dims=0) - points
+    unit_edges = edges / edges.norm(dim=1, keepdim=True).clamp_min(1e-6)
+    cosine = (unit_edges * unit_edges.roll(-1, dims=0)).sum(dim=1)
+    return cosine.square().sum()
+
+
+def _transform_points(matrix, points):
+    import torch
+
+    homogeneous = torch.cat((points, torch.ones_like(points[:, :1])), dim=1)
+    result = (matrix @ homogeneous.T).T
+    return result[:, :2] / result[:, 2:].clamp_min(1e-6)
+
+
+def _homography_from_four_points(source, target):
+    import torch
+
+    rows, values = [], []
+    for (x, y), (u, v) in zip(source, target):
+        zero = torch.zeros_like(x)
+        one = torch.ones_like(x)
+        rows.extend((
+            torch.stack((x, y, one, zero, zero, zero, -u * x, -u * y)),
+            torch.stack((zero, zero, zero, x, y, one, -v * x, -v * y)),
+        ))
+        values.extend((u, v))
+    parameters = torch.linalg.solve(torch.stack(rows), torch.stack(values))
+    one = torch.ones((), dtype=parameters.dtype, device=parameters.device)
+    return torch.cat((parameters, one[None])).reshape(3, 3)
+
+
 class ClassAwareDiceHomographyRefiner(TransformRefiner):
     """Refine moving-to-fixed homography by optimizing Dice per semantic class.
 
@@ -34,6 +75,7 @@ class ClassAwareDiceHomographyRefiner(TransformRefiner):
         regularization: float = 1e-4,
         early_stopping_patience: int | None = 30,
         minimum_delta: float = 1e-5,
+        squareness_weight: float = 0.0,
     ) -> None:
         if iterations <= 0 or learning_rate <= 0:
             raise ValueError("iterations and learning_rate must be positive")
@@ -49,6 +91,12 @@ class ClassAwareDiceHomographyRefiner(TransformRefiner):
         self.regularization = float(regularization)
         self.early_stopping_patience = early_stopping_patience
         self.minimum_delta = float(minimum_delta)
+        # Scale-invariant right-angle prior on the 4 warped corners: a simple
+        # quadrilateral with 4 right angles is necessarily a rectangle, so
+        # this discourages the shear/skew that turns the projection into a
+        # parallelogram without constraining size or aspect ratio at all.
+        # 0.0 (default) leaves every other refiner's behavior unchanged.
+        self.squareness_weight = float(squareness_weight)
 
     def refine(
         self,
@@ -107,7 +155,7 @@ class ClassAwareDiceHomographyRefiner(TransformRefiner):
             device=device,
         )
         initial_matrix = torch.as_tensor(initial_opt, dtype=torch.float32, device=device)
-        target_corners = self._transform_points(initial_matrix, source_corners).detach()
+        target_corners = _transform_points(initial_matrix, source_corners).detach()
         corner_offsets = torch.nn.Parameter(torch.zeros((4, 2), device=device))
         optimizer = torch.optim.Adam([corner_offsets], lr=self.learning_rate)
 
@@ -121,11 +169,14 @@ class ClassAwareDiceHomographyRefiner(TransformRefiner):
 
         def objective():
             optimizer.zero_grad(set_to_none=True)
-            matrix = self._homography_from_four_points(source_corners, target_corners + corner_offsets)
+            points = target_corners + corner_offsets
+            matrix = _homography_from_four_points(source_corners, points)
             warped = self._warp(moving_tensor, matrix, self.optimization_shape)
             dice = self._per_class_dice(fixed_tensor, warped, self.smooth)
             loss = 1.0 - torch.sum(weights * dice)
             loss = loss + self.regularization * corner_offsets.square().mean()
+            if self.squareness_weight:
+                loss = loss + self.squareness_weight * _squareness_penalty(points)
             loss.backward()
             return loss
 
@@ -133,8 +184,9 @@ class ClassAwareDiceHomographyRefiner(TransformRefiner):
             objective()
             optimizer.step()
             with torch.no_grad():
-                evaluated_matrix = self._homography_from_four_points(
-                    source_corners, target_corners + corner_offsets
+                evaluated_points = target_corners + corner_offsets
+                evaluated_matrix = _homography_from_four_points(
+                    source_corners, evaluated_points
                 )
                 evaluated_warp = self._warp(
                     moving_tensor, evaluated_matrix, self.optimization_shape
@@ -143,6 +195,10 @@ class ClassAwareDiceHomographyRefiner(TransformRefiner):
                     fixed_tensor, evaluated_warp, self.smooth
                 )
                 evaluated_loss = 1.0 - torch.sum(weights * evaluated_dice)
+                if self.squareness_weight:
+                    evaluated_loss = evaluated_loss + self.squareness_weight * _squareness_penalty(
+                        evaluated_points
+                    )
                 evaluated_loss += self.regularization * corner_offsets.square().mean()
             value = float(evaluated_loss)
             history.append(value)
@@ -154,7 +210,7 @@ class ClassAwareDiceHomographyRefiner(TransformRefiner):
             if self.early_stopping_patience is not None and stale >= self.early_stopping_patience:
                 break
 
-        final_opt_tensor = self._homography_from_four_points(
+        final_opt_tensor = _homography_from_four_points(
             source_corners, target_corners + best_offsets
         )
         with torch.no_grad():
@@ -228,31 +284,6 @@ class ClassAwareDiceHomographyRefiner(TransformRefiner):
         return functional.grid_sample(
             moving, grid, mode="bilinear", padding_mode="zeros", align_corners=True
         )
-
-    @staticmethod
-    def _transform_points(matrix, points):
-        import torch
-
-        homogeneous = torch.cat((points, torch.ones_like(points[:, :1])), dim=1)
-        result = (matrix @ homogeneous.T).T
-        return result[:, :2] / result[:, 2:].clamp_min(1e-6)
-
-    @staticmethod
-    def _homography_from_four_points(source, target):
-        import torch
-
-        rows, values = [], []
-        for (x, y), (u, v) in zip(source, target):
-            zero = torch.zeros_like(x)
-            one = torch.ones_like(x)
-            rows.extend((
-                torch.stack((x, y, one, zero, zero, zero, -u * x, -u * y)),
-                torch.stack((zero, zero, zero, x, y, one, -v * x, -v * y)),
-            ))
-            values.extend((u, v))
-        parameters = torch.linalg.solve(torch.stack(rows), torch.stack(values))
-        one = torch.ones((), dtype=parameters.dtype, device=parameters.device)
-        return torch.cat((parameters, one[None])).reshape(3, 3)
 
     @staticmethod
     def _rescale_homography(

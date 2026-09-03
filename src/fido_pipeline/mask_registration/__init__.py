@@ -1,9 +1,10 @@
 from .augmentation import GeometricTestTimeAugmentation, NoAugmentation
 from .adaptive import (
-    RegistrationEvidence, RegistrationEvidenceAnalyzer, RegistrationPlan,
+    FailureBranch, GenericToolFallbackBranch, MultiToolFallbackBranch,
+    RegistrationBranch, RegistrationEvidence, RegistrationEvidenceAnalyzer, RegistrationPlan,
     RegistrationTrace, RegistrationTraceVisualizer,
-    RuleBasedMaskRegistrationPipeline, ToolBlob,
-    VesselFirstRegistrationPolicy,
+    RuleBasedMaskRegistrationPipeline, ToolBlob, ToolGuidedVesselBranch, ToolIlmGuidedBranch,
+    ToolOnlyBranch, VesselFirstRegistrationPolicy, VesselPrimaryBranch,
 )
 from .baseclass import (
     CandidateSelector, CorrespondenceFilter, CorrespondenceProvider,

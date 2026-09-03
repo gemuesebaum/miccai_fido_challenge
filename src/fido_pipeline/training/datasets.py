@@ -581,6 +581,68 @@ class TargetSubsetDataset(Sequence):
         return self.dataset.cache_bytes
 
 
+class TipZoomCropd:
+    """With probability p, zoom into the tool tip instead of the full frame.
+
+    Full-frame tool training (``preserve_full_frame=True``) never crops, so
+    the network only ever sees instruments at their native, often small,
+    pixel size. This purely additive augmentation occasionally crops a
+    smaller native-resolution window around the tool pixel farthest from
+    wherever the object meets the frame border -- the same tip proxy used by
+    the tip-weighted loss term in ``losses.py`` -- then upsamples it back to
+    the full frame size, giving the network extra high-effective-resolution
+    tip exposure without ever replacing full-frame supervision outright.
+    """
+
+    def __init__(
+        self, keys: tuple[str, ...], tool_indices: tuple[int, ...], *,
+        probability: float = 0., crop_size: int = 384,
+    ) -> None:
+        self.keys = tuple(keys)
+        self.tool_indices = tuple(tool_indices)
+        self.probability = float(probability)
+        self.crop_size = int(crop_size)
+
+    def __call__(self, data):
+        if not self.tool_indices or self.probability <= 0:
+            return data
+        if torch.rand(()) >= self.probability:
+            return data
+        target = data["target"]
+        target_np = target.numpy() if torch.is_tensor(target) else np.asarray(target)
+        tool_mask = target_np[list(self.tool_indices)].max(axis=0) >= .5
+        if not tool_mask.any():
+            return data
+        height, width = tool_mask.shape
+        crop_size = min(self.crop_size, height, width)
+        ys, xs = np.nonzero(tool_mask)
+        # Nearest-to-border point = presumed handle/entry end; the point
+        # farthest from it is the tip-side extremal end of the object.
+        border_distance = np.minimum(np.minimum(ys, height - 1 - ys), np.minimum(xs, width - 1 - xs))
+        anchor = np.argmin(border_distance)
+        distances = np.sqrt((ys - ys[anchor]) ** 2 + (xs - xs[anchor]) ** 2)
+        tip_index = np.argmax(distances)
+        center_y, center_x = int(ys[tip_index]), int(xs[tip_index])
+        half = crop_size // 2
+        top = int(np.clip(center_y - half, 0, height - crop_size))
+        left = int(np.clip(center_x - half, 0, width - crop_size))
+        result = dict(data)
+        for key in self.keys:
+            source = data[key]
+            is_tensor = torch.is_tensor(source)
+            array = source.numpy() if is_tensor else np.asarray(source)
+            crop = array[..., top:top + crop_size, left:left + crop_size]
+            interpolation = cv2.INTER_LINEAR if key == "input" else cv2.INTER_NEAREST
+            leading_shape = crop.shape[:-2]
+            flattened = crop.reshape(-1, crop.shape[-2], crop.shape[-1])
+            resized = np.stack([
+                cv2.resize(channel.astype(np.float32), (width, height), interpolation=interpolation)
+                for channel in flattened
+            ]).reshape(*leading_shape, height, width).astype(array.dtype)
+            result[key] = torch.from_numpy(resized) if is_tensor else resized
+        return result
+
+
 class MONAIFundusPatchDataset(Sequence):
     """Class-aware native-resolution fundus patches using MONAI transforms."""
 
@@ -597,6 +659,8 @@ class MONAIFundusPatchDataset(Sequence):
         vessel_minimum_displacement_px: float = 0.,
         vessel_maximum_displacement_px: float | None = None,
         categories: tuple[str, ...] | None = None,
+        tip_zoom_probability: float = 0.,
+        tip_zoom_crop_size: int = 384,
     ) -> None:
         try:
             from monai.transforms import (
@@ -622,6 +686,8 @@ class MONAIFundusPatchDataset(Sequence):
         self.samples_per_case = int(samples_per_case)
         self.sampling_regime = sampling_regime
         self.preserve_full_frame = bool(preserve_full_frame)
+        self.tip_zoom_probability = float(tip_zoom_probability)
+        self.tip_zoom_crop_size = int(tip_zoom_crop_size)
         # Default preserved exactly for existing tasks/callers. A task that
         # wants a different structured round-robin (e.g. vessel_ilm's
         # ilm-guaranteed vs. vessel-only alternation) passes its own tuple.
@@ -645,6 +711,11 @@ class MONAIFundusPatchDataset(Sequence):
             transforms = [
                 EnsureTyped(keys=(*keys, "sampling_weight"), dtype=None, track_meta=False),
             ]
+            if self.preserve_full_frame and self.tip_zoom_probability > 0 and self.tool_indices:
+                transforms.append(TipZoomCropd(
+                    keys=keys, tool_indices=self.tool_indices,
+                    probability=self.tip_zoom_probability, crop_size=self.tip_zoom_crop_size,
+                ))
             if not self.preserve_full_frame:
                 transforms.append(
                     RandSpatialCropd(keys=keys, roi_size=patch_shape, random_size=False)

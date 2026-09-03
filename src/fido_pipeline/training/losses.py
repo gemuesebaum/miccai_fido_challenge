@@ -24,6 +24,44 @@ def _soft_skeleton(image, iterations: int):
     return skeleton
 
 
+def _boundary_strength(mask):
+    dilated = functional.max_pool2d(mask, 3, stride=1, padding=1)
+    eroded = -functional.max_pool2d(-mask, 3, stride=1, padding=1)
+    return (dilated - eroded).clamp(0, 1)
+
+
+def _tip_weight_map(mask: torch.Tensor) -> torch.Tensor:
+    """Per-pixel weight over one binary object mask (H, W) emphasizing its tip.
+
+    A cheap proxy for "the instrument tip" that needs no skeletonization: the
+    object pixel nearest to any image border is presumed to be where the
+    tool enters the frame (the uninformative handle end, since the handle
+    looks the same across every tool class); the weight then grows with
+    distance from that anchor, peaking at 1 at the farthest point -- the
+    other extremal end of the object, which for a held instrument is its tip.
+    Returns zeros where the mask is empty.
+    """
+    if not bool(mask.any()):
+        return torch.zeros_like(mask, dtype=torch.float32)
+    height, width = mask.shape[-2:]
+    ys, xs = torch.nonzero(mask, as_tuple=True)
+    border_distance = torch.minimum(
+        torch.minimum(ys.float(), (height - 1 - ys).float()),
+        torch.minimum(xs.float(), (width - 1 - xs).float()),
+    )
+    anchor = torch.argmin(border_distance)
+    anchor_y, anchor_x = ys[anchor].float(), xs[anchor].float()
+    grid_y, grid_x = torch.meshgrid(
+        torch.arange(height, device=mask.device, dtype=torch.float32),
+        torch.arange(width, device=mask.device, dtype=torch.float32),
+        indexing="ij",
+    )
+    distance = torch.sqrt((grid_y - anchor_y) ** 2 + (grid_x - anchor_x) ** 2)
+    weight = distance * mask.float()
+    peak = weight.amax().clamp_min(1e-6)
+    return weight / peak
+
+
 class MultilabelSegmentationLoss(nn.Module):
     def __init__(
         self,
@@ -134,7 +172,7 @@ class MultilabelSegmentationLoss(nn.Module):
         extent_dice = 1 - (2 * intersection + 1) / (denominator + 1)
         extent_loss = extent_bce + extent_dice
 
-        true_boundary = self._boundary_strength(union_truth)
+        true_boundary = _boundary_strength(union_truth)
         boundary_logits = outputs["tool_boundary_logits"]
         boundary_bce_pixels = functional.binary_cross_entropy_with_logits(
             boundary_logits, true_boundary, reduction="none",
@@ -245,8 +283,8 @@ class MultilabelSegmentationLoss(nn.Module):
         if self.boundary_weight and include_cldice:
             predicted_vessel = probability[:, self.vessel_index:self.vessel_index + 1]
             true_vessel = truth[:, self.vessel_index:self.vessel_index + 1]
-            predicted_boundary = self._boundary_strength(predicted_vessel)
-            true_boundary = self._boundary_strength(true_vessel)
+            predicted_boundary = _boundary_strength(predicted_vessel)
+            true_boundary = _boundary_strength(true_vessel)
             boundary_intersection = (predicted_boundary * true_boundary).sum()
             boundary_denominator = predicted_boundary.sum() + true_boundary.sum()
             boundary_loss = 1 - (2 * boundary_intersection + 1) / (boundary_denominator + 1)
@@ -348,11 +386,6 @@ class MultilabelSegmentationLoss(nn.Module):
             "tool_separation_loss": tool_separation_loss.detach(),
         }
 
-    @staticmethod
-    def _boundary_strength(mask):
-        dilated = functional.max_pool2d(mask, 3, stride=1, padding=1)
-        eroded = -functional.max_pool2d(-mask, 3, stride=1, padding=1)
-        return (dilated - eroded).clamp(0, 1)
 
 
 class ExclusiveClassSegmentationLoss(nn.Module):
@@ -383,6 +416,12 @@ class ExclusiveClassSegmentationLoss(nn.Module):
         ce_weight: float = 1.0,
         dice_weight: float = 1.0,
         deep_supervision_weights: tuple[float, ...] = (1.0, 0.25, 0.0),
+        tool_indices: tuple[int, ...] = (),
+        tool_object_tip_weight: float = 0.0,
+        tip_focus_strength: float = 3.0,
+        tool_cldice_weight: float = 0.0,
+        tool_boundary_weight: float = 0.0,
+        skeleton_iterations: int = 10,
     ) -> None:
         super().__init__()
         weights = torch.tensor((float(background_weight), *class_weights), dtype=torch.float32)
@@ -392,6 +431,12 @@ class ExclusiveClassSegmentationLoss(nn.Module):
         if not deep_supervision_weights or min(deep_supervision_weights) < 0:
             raise ValueError("deep supervision weights must be non-negative")
         self.deep_supervision_weights = tuple(map(float, deep_supervision_weights))
+        self.tool_indices = tuple(map(int, tool_indices))
+        self.tool_object_tip_weight = float(tool_object_tip_weight)
+        self.tip_focus_strength = float(tip_focus_strength)
+        self.tool_cldice_weight = float(tool_cldice_weight)
+        self.tool_boundary_weight = float(tool_boundary_weight)
+        self.skeleton_iterations = int(skeleton_iterations)
 
     def forward(self, logits, target, valid=None):
         if isinstance(logits, dict):
@@ -443,7 +488,52 @@ class ExclusiveClassSegmentationLoss(nn.Module):
         dice_per_class = (2 * intersection + 1) / (denominator + 1)
         dice_loss = ((1 - dice_per_class) * weights).sum() / weights.sum()
 
-        total = self.ce_weight * ce + self.dice_weight * dice_loss
+        # A pixel far from wherever its tool object meets the frame border is
+        # presumed closer to the instrument's tip -- the handle looks the
+        # same across every tool class, so the tip is what actually has to
+        # drive the identity decision. This adds *extra* weight there on top
+        # of the uniform per-pixel CE above rather than replacing it.
+        tip_ce_loss = logits.new_tensor(0.0)
+        if self.tool_indices and self.tool_object_tip_weight:
+            tip_weight = torch.zeros_like(target[:, 0])
+            for batch_index in range(target.shape[0]):
+                for class_index in self.tool_indices:
+                    class_mask = target[batch_index, class_index] > .5
+                    if class_mask.any():
+                        tip_weight[batch_index] = torch.maximum(
+                            tip_weight[batch_index], _tip_weight_map(class_mask),
+                        )
+            pixel_weight = (1. + self.tip_focus_strength * tip_weight) * pixel_valid
+            tip_ce_loss = (ce_pixels * pixel_weight).sum() / pixel_weight.sum().clamp_min(1e-6)
+
+        # Topology continuity over the tool union -- plain per-pixel CE/Dice
+        # under-penalizes small breaks in a thin instrument shaft, which is a
+        # plausible direct cause of holes in the predicted mask.
+        tool_cldice_loss = logits.new_tensor(0.0)
+        tool_boundary_loss = logits.new_tensor(0.0)
+        if self.tool_indices and (self.tool_cldice_weight or self.tool_boundary_weight):
+            tool_channels = [index + 1 for index in self.tool_indices]
+            predicted_tool = masked_probability[:, tool_channels].amax(dim=1, keepdim=True)
+            true_tool = masked_truth[:, tool_channels].amax(dim=1, keepdim=True)
+            if self.tool_cldice_weight:
+                predicted_skeleton = _soft_skeleton(predicted_tool, self.skeleton_iterations)
+                true_skeleton = _soft_skeleton(true_tool, self.skeleton_iterations)
+                precision = (predicted_skeleton * true_tool).sum() / predicted_skeleton.sum().clamp_min(1e-6)
+                sensitivity = (true_skeleton * predicted_tool).sum() / true_skeleton.sum().clamp_min(1e-6)
+                tool_cldice_loss = 1 - (2 * precision * sensitivity) / (precision + sensitivity).clamp_min(1e-6)
+            if self.tool_boundary_weight:
+                predicted_boundary = _boundary_strength(predicted_tool)
+                true_boundary = _boundary_strength(true_tool)
+                boundary_intersection = (predicted_boundary * true_boundary).sum()
+                boundary_denominator = predicted_boundary.sum() + true_boundary.sum()
+                tool_boundary_loss = 1 - (2 * boundary_intersection + 1) / (boundary_denominator + 1)
+
+        total = (
+            self.ce_weight * ce + self.dice_weight * dice_loss
+            + self.tool_object_tip_weight * tip_ce_loss
+            + self.tool_cldice_weight * tool_cldice_loss
+            + self.tool_boundary_weight * tool_boundary_loss
+        )
         return total, {
             "loss": total.detach(),
             "ce": ce.detach(),
@@ -453,5 +543,8 @@ class ExclusiveClassSegmentationLoss(nn.Module):
             # separately since it isn't one of ``configuration.class_names``.
             "dice_per_class": dice_per_class[1:].detach(),
             "background_dice": dice_per_class[0].detach(),
-            "cldice_loss": logits.new_tensor(0.0),
+            "cldice_loss": tool_cldice_loss.detach(),
+            "tool_object_tip_loss": tip_ce_loss.detach(),
+            "tool_cldice_loss": tool_cldice_loss.detach(),
+            "tool_boundary_loss": tool_boundary_loss.detach(),
         }

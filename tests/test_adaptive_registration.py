@@ -42,13 +42,16 @@ def test_unique_shared_tool_guides_vessel_and_keeps_bilateral_ilm():
     assert plan.use_tool_tip_crop
 
 
-def test_ambiguous_tools_fall_back_to_vessels_but_not_remove_ilm():
+def test_ambiguous_tools_fall_back_to_multi_tool_match_with_all_bilateral_classes():
     evidence = analyzer().analyze(pair(
         fixed_tools=("forceps", "forceps"), moving_tools=("forceps",),
     ))
     plan = VesselFirstRegistrationPolicy().choose(evidence)
-    assert plan.branch == "vessel_primary"
-    assert plan.active_classes == ("vessels", "ilm")
+    assert len(evidence.fixed_tools) > 1
+    assert plan.branch == "multi_tool_fallback"
+    assert plan.active_classes == ("vessels", "ilm", "forceps")
+    assert not plan.use_tool_tip_crop
+    assert plan.skip_refinement
 
 
 def test_same_class_fragments_are_one_semantic_tool_identity():
@@ -91,7 +94,11 @@ def test_tool_only_without_bilateral_ilm_has_no_refinement_evidence():
     assert plan.active_classes == ("cannula",)
 
 
-def test_non_bilateral_cf_tool_hallucinations_do_not_block_tool_only_match():
+def test_non_bilateral_cf_tool_hallucinations_do_not_block_tool_ilm_match():
+    # ilm_both defaults True, so this exact-tool-plus-insufficient-vessels
+    # case routes to tool_ilm_guided, not tool_only (see
+    # test_tool_only_fires_without_bilateral_ilm below for the ilm_both=False
+    # case that does still reach tool_only).
     evidence = analyzer().analyze(pair(
         vessels=False,
         fixed_tools=("cannula", "forceps", "endoilluminator"),
@@ -100,8 +107,25 @@ def test_non_bilateral_cf_tool_hallucinations_do_not_block_tool_only_match():
     plan = VesselFirstRegistrationPolicy().choose(evidence)
     assert tuple(blob.class_name for blob in evidence.fixed_tools) == ("cannula",)
     assert tuple(blob.class_name for blob in evidence.moving_tools) == ("cannula",)
-    assert plan.branch == "tool_only"
+    assert plan.branch == "tool_ilm_guided"
     assert plan.active_classes == ("ilm", "cannula")
+    assert plan.crop_must_contain == ("ilm",)
+    assert not plan.matching_only
+    assert not plan.skip_refinement
+
+
+def test_tool_only_fires_without_bilateral_ilm():
+    evidence = analyzer().analyze(pair(
+        vessels=False, ilm_both=False,
+        fixed_tools=("cannula", "forceps", "endoilluminator"),
+        moving_tools=("cannula",),
+    ))
+    plan = VesselFirstRegistrationPolicy().choose(evidence)
+    assert plan.branch == "tool_only"
+    assert plan.active_classes == ("cannula",)
+    assert plan.matching_only
+    assert plan.skip_refinement
+    assert plan.supports_followup_refinement
 
 
 def test_no_evidence_is_an_explicit_failure():

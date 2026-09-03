@@ -64,6 +64,7 @@ class OCTTrainingRunAnalyzer:
         self, raw_root: str | Path, *, split: str = "test", device: str = "auto",
         tta: str = "none", threshold: float | Mapping[str, float] | None = None,
         input_mode: str = "all", exclusive_class_indices: tuple[int, ...] = (),
+        object_consistency: bool = True, keep_largest_component: bool = False,
         object_discovery_dilation_px: int = 8,
         show: bool = True,
     ) -> dict:
@@ -71,6 +72,8 @@ class OCTTrainingRunAnalyzer:
             raw_root, split=split, device=device, threshold=threshold,
             input_mode=input_mode, tta=tta,
             exclusive_class_indices=exclusive_class_indices,
+            object_consistency=object_consistency,
+            keep_largest_component=keep_largest_component,
             object_discovery_dilation_px=object_discovery_dilation_px,
         )
         report = {
@@ -216,6 +219,7 @@ class OCTTrainingRunAnalyzer:
         batch_size: int = 4, threshold: float | Mapping[str, float] | None = .5,
         input_mode: str = "all", progress=None, tta: str = "none",
         exclusive_class_indices: tuple[int, ...] = (),
+        object_consistency: bool = True, keep_largest_component: bool = False,
         object_discovery_dilation_px: int = 8,
         maximum_cases: int | None = None,
         case_ids: Sequence[str] | None = None,
@@ -342,14 +346,18 @@ class OCTTrainingRunAnalyzer:
         results = []
         self._probabilities.clear()
         threshold_mapping = {index: value for index, value in enumerate(thresholds)}
-        # background_softmax's single softmax already resolves tool identity
-        # exclusively per pixel -- the object-consistency postprocessor only
-        # arbitrates overlaps between independent per-class sigmoids.
+        # background_softmax's single softmax already makes each pixel's raw
+        # class exclusive, but neighboring pixels within one physical object
+        # can still disagree at the margins -- object consistency's
+        # dilate/connected-component/majority-class unification is still
+        # meaningful there, so it stays tied to the requested flag regardless
+        # of loss profile. background_softmax only changes the activation
+        # used to decode probabilities below.
         background_softmax = self.metadata.get("loss_profile") == "background_softmax"
         engine = SegmentationInferenceEngine(
             self._model, device=str(self._device), roi_size=None, tta=tta,
             thresholds=threshold_mapping,
-            exclusive_class_indices=() if background_softmax else exclusive_class_indices,
+            exclusive_class_indices=exclusive_class_indices,
             object_discovery_dilation_px=object_discovery_dilation_px,
             activation="background_reference_softmax" if background_softmax else "sigmoid",
         )
@@ -363,7 +371,10 @@ class OCTTrainingRunAnalyzer:
             source = F.interpolate(source, size=shape, mode="bilinear", align_corners=False)
             source = apply_projection_mode(source, input_mode)
             prediction_objects = [
-                engine.predict(item, object_consistency=bool(exclusive_class_indices))
+                engine.predict(
+                    item, object_consistency=bool(exclusive_class_indices) and object_consistency,
+                    keep_largest_component=bool(exclusive_class_indices) and keep_largest_component,
+                )
                 for item in source
             ]
             probability = np.stack([item.probability for item in prediction_objects])
@@ -396,12 +407,15 @@ class OCTTrainingRunAnalyzer:
         random_seed: int = 0, device: str = "auto", tta: str = "none",
         threshold: float | Mapping[str, float] | None = None,
         input_mode: str = "all", exclusive_class_indices: tuple[int, ...] = (),
+        object_consistency: bool = True, keep_largest_component: bool = False,
         object_discovery_dilation_px: int = 8, show: bool = True,
     ) -> dict:
         rows = self.evaluate_split(
             raw_root, split=split, device=device, threshold=threshold,
             input_mode=input_mode, tta=tta,
             exclusive_class_indices=exclusive_class_indices,
+            object_consistency=object_consistency,
+            keep_largest_component=keep_largest_component,
             object_discovery_dilation_px=object_discovery_dilation_px,
             maximum_cases=case_count, case_ids=case_ids,
             random_seed=random_seed, scenario=scenario,
@@ -442,12 +456,28 @@ class OCTTrainingRunAnalyzer:
         return {"worst": rows[0], "median": rows[len(rows) // 2], "best": rows[-1]}
 
     def plot_representative_cases(
-        self, *, score: str = "mean_present_dice", figsize=(20, 13),
+        self, *, score: str = "mean_present_dice", figsize=None,
     ):
         selected = self.representative_cases(score=score)
-        figure, axes = plt.subplots(3, 6, figsize=figsize)
+        stored_predictions = {
+            quality: self._prediction_objects.get(self._dataset[row["index"]]["case_id"])
+            for quality, row in selected.items()
+        }
+        show_before_after = any(
+            stored is not None and (stored.object_consistency or stored.keep_largest_component)
+            for stored in stored_predictions.values()
+        )
+        show_tool_consistency = any(
+            stored is not None and stored.tool_diagnostics is not None
+            for stored in stored_predictions.values()
+        )
+        fixed_columns = 6
+        columns = fixed_columns + int(show_before_after) + int(show_tool_consistency)
+        figsize = figsize or (20 / fixed_columns * columns, 13)
+        figure, axes = plt.subplots(3, columns, figsize=figsize)
         for row_index, (quality, row) in enumerate(selected.items()):
             sample = self._dataset[row["index"]]
+            stored = stored_predictions[quality]
             source = torch.from_numpy(sample["input"])[None]
             source = F.interpolate(source, size=(512, 512), mode="bilinear", align_corners=False)[0].numpy()
             target = torch.from_numpy(sample["target"])[None]
@@ -470,15 +500,69 @@ class OCTTrainingRunAnalyzer:
                 *((source[index], f"{name} projection", "gray")
                   for index, name in enumerate(projection_names)),
                 (truth_color, "Native OCT labels", None),
-                (prediction_color, "Prediction", None),
-                (probability[0], f"Class 0 probability\nDice={row['primary_class_dice']:.3f}", "magma"),
             ]
+            if show_before_after:
+                if stored is not None:
+                    raw_probability = torch.from_numpy(stored.raw_probability)[None]
+                    raw_probability = F.interpolate(
+                        raw_probability, size=(512, 512), mode="bilinear", align_corners=False,
+                    )[0].numpy()
+                    raw_prediction = raw_probability >= thresholds
+                else:
+                    raw_prediction = prediction
+                panels.append((
+                    self._color_mask(raw_prediction), "Prediction\n(before postprocessing)", None,
+                ))
+            panels.append((
+                prediction_color,
+                "Prediction\n(after postprocessing)" if show_before_after else "Prediction",
+                None,
+            ))
+            panels.append((
+                probability[0], f"Class 0 probability\nDice={row['primary_class_dice']:.3f}", "magma",
+            ))
             for column, (image, title, cmap) in enumerate(panels):
                 axes[row_index, column].imshow(image, cmap=cmap)
                 prefix = f"{quality}: {sample['case_id']}\n{score}={row[score]:.3f}\n" if column == 0 else ""
                 axes[row_index, column].set_title(prefix + title)
                 axes[row_index, column].axis("off")
+            if show_tool_consistency:
+                axis = axes[row_index, fixed_columns + int(show_before_after)]
+                if stored is not None and stored.tool_diagnostics is not None:
+                    axis.imshow(source[0], cmap="gray", alpha=.5)
+                    axis.imshow(
+                        self._tool_consistency_panel(stored.tool_diagnostics, size=(512, 512)),
+                        alpha=.75,
+                    )
+                    axis.set_title("Undilated tool mask\nkept (green) vs discarded (red)")
+                else:
+                    axis.text(
+                        .5, .5, "No tool-consistency\ndiagnostics for this case",
+                        ha="center", va="center", transform=axis.transAxes,
+                    )
+                axis.axis("off")
         figure.tight_layout(); return figure
+
+    @staticmethod
+    def _tool_consistency_panel(diagnostics, *, size: tuple[int, int]) -> np.ndarray:
+        """RGBA overlay: undilated tool pixels colored by kept/discarded.
+
+        The kept/discarded split comes from the largest-component decision,
+        which used dilated components whenever object consistency ran, but
+        the drawn extent is always ``diagnostics.undilated_mask`` -- dilation
+        never enlarges the geometry shown here. Masks are nearest-neighbor
+        resized to the display size to keep their hard edges.
+        """
+        def resize(mask):
+            tensor = torch.from_numpy(mask.any(axis=0))[None, None].float()
+            return F.interpolate(tensor, size=size, mode="nearest")[0, 0].numpy() > 0
+
+        kept = resize(diagnostics.kept_mask)
+        discarded = resize(diagnostics.discarded_mask)
+        panel = np.zeros((*size, 4), dtype=np.float32)
+        panel[kept] = (.20, 1.00, .30, 1.0)
+        panel[discarded] = (1.00, .20, .20, 1.0)
+        return panel
 
     def _color_mask(self, mask):
         color = np.zeros((*mask.shape[1:], 3), dtype=np.float32)

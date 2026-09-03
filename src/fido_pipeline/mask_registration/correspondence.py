@@ -26,11 +26,21 @@ class FundusToolTipCropper:
 
     TOOL_CLASSES = ("forceps", "endoilluminator", "cannula")
 
-    def __init__(self, crop_shape: tuple[int, int] = (512, 512), *, threshold: float = 0.5):
+    def __init__(
+        self, crop_shape: tuple[int, int] = (512, 512), *, threshold: float = 0.5,
+        must_contain_classes: tuple[str, ...] = (), contain_margin_px: int = 24,
+    ):
         if len(crop_shape) != 2 or min(crop_shape) <= 0 or not 0 <= threshold <= 1:
             raise ValueError("invalid fundus tool crop configuration")
+        if contain_margin_px < 0:
+            raise ValueError("contain_margin_px must be non-negative")
         self.crop_shape = tuple(map(int, crop_shape))
         self.threshold = float(threshold)
+        # Classes (e.g. "ilm") whose bilateral fixed-mask extent the crop
+        # below is grown -- never shrunk -- to fully contain, plus a margin.
+        # The crop stays tip-centered by default; this only expands it.
+        self.must_contain_classes = tuple(must_contain_classes)
+        self.contain_margin_px = int(contain_margin_px)
 
     def crop(self, pair: MaskPair, images: ImagePair):
         active = set(pair.active_class_indices)
@@ -82,6 +92,12 @@ class FundusToolTipCropper:
         x0 = int(np.clip(round(float(tip[0]) - crop_width / 2), 0, fixed_width - crop_width))
         y0 = int(np.clip(round(float(tip[1]) - crop_height / 2), 0, fixed_height - crop_height))
         x1, y1 = x0 + crop_width, y0 + crop_height
+        contained_classes = ()
+        if self.must_contain_classes:
+            x0, y0, x1, y1, contained_classes = self._expand_to_contain(
+                pair, (x0, y0, x1, y1), fixed_width, fixed_height,
+            )
+            crop_height, crop_width = y1 - y0, x1 - x0
         cropped = np.ascontiguousarray(images.fixed[y0:y1, x0:x1])
         crop_to_full = np.array([[1, 0, x0], [0, 1, y0], [0, 0, 1]], np.float64)
         probabilities = tip_probabilities[list(tool_indices), int(tip[1]), int(tip[0])]
@@ -112,8 +128,34 @@ class FundusToolTipCropper:
             "crop_xyxy_full": (x0, y0, x1, y1),
             "requested_crop_shape": self.crop_shape,
             "actual_crop_shape": (crop_height, crop_width),
+            "must_contain_classes": self.must_contain_classes,
+            "contained_classes": contained_classes,
             "oct_cropped": False,
         }
+
+    def _expand_to_contain(self, pair, box, width, height):
+        """Grow (never shrink) ``box`` to fully contain each present class in
+        ``self.must_contain_classes``, plus ``self.contain_margin_px``,
+        clipped to the image bounds."""
+        x0, y0, x1, y1 = box
+        contained = []
+        for name in self.must_contain_classes:
+            if name not in pair.class_names:
+                continue
+            index = pair.class_names.index(name)
+            mask = pair.fixed[index] >= self.threshold
+            if not mask.any():
+                continue
+            ys, xs = np.nonzero(mask)
+            margin = self.contain_margin_px
+            x0 = min(x0, int(xs.min()) - margin)
+            y0 = min(y0, int(ys.min()) - margin)
+            x1 = max(x1, int(xs.max()) + 1 + margin)
+            y1 = max(y1, int(ys.max()) + 1 + margin)
+            contained.append(name)
+        x0, y0 = max(0, x0), max(0, y0)
+        x1, y1 = min(width, x1), min(height, y1)
+        return x0, y0, x1, y1, tuple(contained)
 
     @staticmethod
     def _tip_from_boundary_distance(points, width, height):

@@ -10,11 +10,11 @@ from .annotations import RawMicroscopeAnnotation, RawMicroscopeAnnotationReader
 from .datasets import (
     FundusSegmentationDataset, InMemoryNativeFundusDataset,
     MONAIFundusPatchDataset, MONAIOCTAugmentedDataset, TargetSubsetDataset,
-    InMemoryNativeOCTProjectionDataset,
+    InMemoryNativeOCTProjectionDataset, TipZoomCropd,
     InMemoryOCTProjectionDataset, OCTSegmentationDataset,
 )
 from .losses import ExclusiveClassSegmentationLoss, MultilabelSegmentationLoss
-from .tool_consistency import ToolObjectConsistencyPostprocessor
+from .tool_consistency import ToolConsistencyDiagnostics, ToolObjectConsistencyPostprocessor
 from .segmentation_inference import SegmentationInferenceEngine, SegmentationPrediction
 from .augmentation_analysis import TrainingAugmentationAnalyzer
 from .inference import OCTSegmentationInferenceEngine, OCTSegmentationInferenceResult
@@ -56,11 +56,13 @@ from .visualization import OCTTargetVisualizer
 __all__ = [
     "FundusSegmentationDataset", "InMemoryNativeFundusDataset",
     "MONAIFundusPatchDataset", "MONAIOCTAugmentedDataset", "TargetSubsetDataset",
+    "TipZoomCropd",
     "FundusAugmentationConfiguration", "FundusSegmentationAugmentation",
     "SharedGeometricAugmentationConfiguration", "SHARED_GEOMETRY",
     "InMemoryNativeOCTProjectionDataset",
     "InMemoryOCTProjectionDataset", "MultilabelSegmentationLoss",
     "ExclusiveClassSegmentationLoss",
+    "ToolConsistencyDiagnostics",
     "ToolObjectConsistencyPostprocessor",
     "SegmentationInferenceEngine", "SegmentationPrediction",
     "TrainingAugmentationAnalyzer",

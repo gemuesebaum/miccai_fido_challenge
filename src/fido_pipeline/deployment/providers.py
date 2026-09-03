@@ -10,8 +10,53 @@ import numpy as np
 
 from fido_pipeline.training import ToolObjectConsistencyPostprocessor
 
-from .baseclass import MaskProvider, ModalityPreprocessor, ProbabilityMerger, ProbabilityPredictor
+from .baseclass import (
+    MaskProvider, ModalityPreprocessor, ProbabilityMerger, ProbabilityPostprocessor,
+    ProbabilityPredictor,
+)
 from .models import MaskPrediction
+
+
+class PassthroughProbabilityPostprocessor(ProbabilityPostprocessor):
+    """Do-nothing postprocessor: raw independent per-class probabilities."""
+
+    resolves_identity = False
+
+    def __call__(self, probability: np.ndarray) -> np.ndarray:
+        return probability
+
+
+class ToolConsistencyProbabilityPostprocessor(ProbabilityPostprocessor):
+    """The dilate/connected-component/majority-class identity procedure.
+
+    Thin wrapper around ``ToolObjectConsistencyPostprocessor`` exposing it as
+    a swappable ``ProbabilityPostprocessor`` object -- the same engine and
+    flags (``object_consistency``, ``keep_largest_component``) used in
+    training-run analysis, now pluggable into a MaskProvider.
+    """
+
+    def __init__(
+        self, tool_indices: tuple[int, ...], *, object_consistency: bool = True,
+        keep_largest_component: bool = False, discovery_dilation_radius_px: int = 8,
+        minimum_component_pixels: int = 8,
+    ) -> None:
+        self.object_consistency = bool(object_consistency)
+        self.keep_largest_component = bool(keep_largest_component)
+        self.resolves_identity = bool(tool_indices) and self.object_consistency
+        self._postprocessor = (
+            ToolObjectConsistencyPostprocessor(
+                tool_indices, discovery_dilation_radius_px=discovery_dilation_radius_px,
+                minimum_component_pixels=minimum_component_pixels,
+            ) if tool_indices else None
+        )
+
+    def __call__(self, probability: np.ndarray) -> np.ndarray:
+        if self._postprocessor is None:
+            return probability
+        return self._postprocessor(
+            probability, object_consistency=self.object_consistency,
+            keep_largest_component=self.keep_largest_component,
+        )
 
 
 class MeanProbabilityMerger(ProbabilityMerger):
@@ -61,13 +106,13 @@ class TorchSegmentationPredictor(ProbabilityPredictor):
 
     def __init__(
         self, model, *, device="auto", roi_size=None, overlap=.5,
-        window_batch_size=4, tta="none", input_shape=None,
+        window_batch_size=4, tta="none", input_shape=None, activation="sigmoid",
     ) -> None:
         self.input_shape = None if input_shape is None else tuple(map(int, input_shape))
         from fido_pipeline.training import SegmentationInferenceEngine
         self.engine = SegmentationInferenceEngine(
             model, device=device, roi_size=roi_size, overlap=overlap,
-            window_batch_size=window_batch_size, tta=tta,
+            window_batch_size=window_batch_size, tta=tta, activation=activation,
         )
 
     def predict_probability(self, image: np.ndarray) -> np.ndarray:
@@ -97,8 +142,18 @@ class SemanticMaskProvider(MaskProvider):
         output_class_names: Sequence[str] | None = None,
         exclusive_tool_classes: Sequence[str] = (),
         object_discovery_dilation_px: int = 8,
+        object_consistency: bool = True,
+        keep_largest_component: bool = False,
+        postprocessor: ProbabilityPostprocessor | None = None,
         source_to_mask=None,
     ) -> None:
+        """``postprocessor`` is an injectable strategy object (Passthrough,
+        ToolConsistency, or any custom ``ProbabilityPostprocessor``). Leaving
+        it unset preserves the previous fixed behavior: a tool-consistency
+        postprocessor when ``exclusive_tool_classes`` is non-empty
+        (configurable via ``object_consistency``/``keep_largest_component``),
+        otherwise a plain passthrough.
+        """
         if not predictors:
             raise ValueError("at least one segmentation predictor is required")
         self.preprocessor = preprocessor
@@ -115,13 +170,15 @@ class SemanticMaskProvider(MaskProvider):
         unknown_outputs = set(self.class_mapping.values()) - set(self.output_class_names)
         if unknown or unknown_outputs:
             raise ValueError(f"invalid class mapping inputs={unknown}, outputs={unknown_outputs}")
-        tool_indices = tuple(
+        self._tool_indices = tuple(
             self.output_class_names.index(name) for name in exclusive_tool_classes
         )
-        self.postprocessor = (
-            ToolObjectConsistencyPostprocessor(
-                tool_indices, discovery_dilation_radius_px=object_discovery_dilation_px,
-            ) if tool_indices else None
+        self.postprocessor = postprocessor or (
+            ToolConsistencyProbabilityPostprocessor(
+                self._tool_indices, object_consistency=object_consistency,
+                keep_largest_component=keep_largest_component,
+                discovery_dilation_radius_px=object_discovery_dilation_px,
+            ) if self._tool_indices else PassthroughProbabilityPostprocessor()
         )
         self._source_to_mask = source_to_mask
 
@@ -136,18 +193,17 @@ class SemanticMaskProvider(MaskProvider):
             raise ValueError("model output channels do not match configured class_names")
         merged = self._resize(self.merger.merge(individual))
         probability = self._map_classes(merged)
-        if self.postprocessor is not None:
-            probability = self.postprocessor(probability)
+        probability = self.postprocessor(probability)
         thresholds = self._thresholds()
         mask = probability >= thresholds[:, None, None]
-        if self.postprocessor is not None:
+        if self.postprocessor.resolves_identity and self._tool_indices:
             # The postprocessor already committed each unionized pixel to one
             # tool identity (zeroing every other channel there). Re-thresholding
             # a resolved pixel against that class's own calibrated bar punches
             # holes in an otherwise-correct object whenever the bar sits above
             # the postprocessor's 0.5 discovery threshold (e.g. endoilluminator
             # at 0.675). A resolved pixel counts regardless of that bar.
-            tool_indices = np.asarray(self.postprocessor.tool_indices)
+            tool_indices = np.asarray(self._tool_indices)
             mask[tool_indices] |= probability[tool_indices] > 0
         transform = self._resolve_source_to_mask(source, probability.shape[-2:])
         return MaskPrediction(

@@ -7,6 +7,34 @@ from torch import nn
 from torch.nn import functional as functional
 
 
+class _SoftStem(nn.Module):
+    """Two stride-2 convs replacing ConvNeXt's single 4x4/stride-4 patchify.
+
+    The plain patchify stem never produces a genuine stride-2 feature, so a
+    high-resolution decoder branch fusing with it has to fall back to raw
+    RGB. This exposes the real intermediate stride-2 activation instead,
+    normalized the same way torchvision's own stem normalizes its output.
+    """
+
+    def __init__(self, out_channels: int = 96, mid_channels: int = 48) -> None:
+        super().__init__()
+        from torchvision.models.convnext import LayerNorm2d
+
+        self.to_stride2 = nn.Sequential(
+            nn.Conv2d(3, mid_channels, 3, stride=2, padding=1, bias=False),
+            LayerNorm2d(mid_channels), nn.GELU(),
+        )
+        self.to_stride4 = nn.Sequential(
+            nn.Conv2d(mid_channels, out_channels, 3, stride=2, padding=1, bias=False),
+            LayerNorm2d(out_channels),
+        )
+
+    def forward(self, image):
+        stride2 = self.to_stride2(image)
+        stride4 = self.to_stride4(stride2)
+        return stride4, stride2
+
+
 class DecoderBlock(nn.Module):
     def __init__(self, input_channels: int, skip_channels: int, output_channels: int) -> None:
         super().__init__()
@@ -34,13 +62,28 @@ class ConvNeXtUNet(nn.Module):
     def __init__(
         self, classes: int, *, pretrained: bool = True,
         normalize_input: bool = True, deep_supervision: bool = True,
+        backbone: str = "tiny", global_context: bool = False,
     ) -> None:
         super().__init__()
-        from torchvision.models import ConvNeXt_Tiny_Weights, convnext_tiny
+        from torchvision.models import (
+            ConvNeXt_Small_Weights, ConvNeXt_Tiny_Weights, convnext_small, convnext_tiny,
+        )
 
-        weights = ConvNeXt_Tiny_Weights.DEFAULT if pretrained else None
-        backbone = convnext_tiny(weights=weights)
-        self.features = backbone.features
+        # Small shares Tiny's channel widths (96/192/384/768) -- only stage 3
+        # goes from 9 to 27 blocks -- so the decoder below is unaffected by
+        # this choice; it exists to test whether more depth/receptive field
+        # at that stage, not more resolution, is the actual bottleneck.
+        constructors = {
+            "tiny": (convnext_tiny, ConvNeXt_Tiny_Weights),
+            "small": (convnext_small, ConvNeXt_Small_Weights),
+        }
+        if backbone not in constructors:
+            raise ValueError(f"backbone must be one of {tuple(constructors)}")
+        self.backbone_name = backbone
+        constructor, weights_enum = constructors[backbone]
+        weights = weights_enum.DEFAULT if pretrained else None
+        network = constructor(weights=weights)
+        self.features = network.features
         self.normalize_input = bool(normalize_input)
         self.deep_supervision = bool(deep_supervision)
         self.register_buffer("image_mean", torch.tensor((0.485, 0.456, 0.406))[None, :, None, None])
@@ -54,6 +97,22 @@ class ConvNeXtUNet(nn.Module):
             nn.Conv2d(96, 64, 3, padding=1, bias=False),
             nn.GroupNorm(32, 64), nn.GELU(), nn.Conv2d(64, classes, 1),
         )
+        # A shared whole-image summary broadcast back into the deepest
+        # feature map, so every spatial location's decision carries a
+        # literal global signal regardless of how concentrated ConvNeXt's
+        # effective (as opposed to nominal) receptive field actually is.
+        self.global_context_pool = nn.AdaptiveAvgPool2d(1) if global_context else None
+        self.global_context_project = (
+            nn.Sequential(nn.Linear(768, 768), nn.GELU(), nn.Linear(768, 768))
+            if global_context else None
+        )
+
+    def _apply_global_context(self, deepest_feature):
+        if self.global_context_pool is None:
+            return deepest_feature
+        context = self.global_context_pool(deepest_feature).flatten(1)
+        context = self.global_context_project(context)
+        return deepest_feature + context[:, :, None, None]
 
     def forward(self, image):
         output_shape = image.shape[-2:]
@@ -65,6 +124,7 @@ class ConvNeXtUNet(nn.Module):
             value = layer(value)
             if index in (1, 3, 5, 7):
                 skips.append(value)
+        skips[3] = self._apply_global_context(skips[3])
         scale_16 = self.decoder3(skips[3], skips[2])
         scale_8 = self.decoder2(scale_16, skips[1])
         scale_4 = self.decoder1(scale_8, skips[0])
@@ -91,8 +151,14 @@ class FundusConvNeXtUNet(ConvNeXtUNet):
 class FundusHighResolutionConvNeXtUNet(ConvNeXtUNet):
     """ConvNeXt context plus genuine 1/2- and full-resolution RGB skips."""
 
-    def __init__(self, classes: int, *, pretrained: bool = True, deep_supervision=True):
-        super().__init__(classes, pretrained=pretrained, deep_supervision=deep_supervision)
+    def __init__(
+        self, classes: int, *, pretrained: bool = True, deep_supervision=True,
+        backbone: str = "tiny", global_context: bool = False, stem: str = "patchify",
+    ):
+        super().__init__(
+            classes, pretrained=pretrained, deep_supervision=deep_supervision,
+            backbone=backbone, global_context=global_context,
+        )
         self.high_resolution_full = nn.Sequential(
             nn.Conv2d(3, 24, 3, padding=1, bias=False), nn.GroupNorm(8, 24), nn.GELU(),
             nn.Conv2d(24, 24, 3, padding=1, bias=False), nn.GroupNorm(8, 24), nn.GELU(),
@@ -102,6 +168,16 @@ class FundusHighResolutionConvNeXtUNet(ConvNeXtUNet):
             nn.GroupNorm(16, 48), nn.GELU(),
             nn.Conv2d(48, 48, 3, padding=1, bias=False), nn.GroupNorm(16, 48), nn.GELU(),
         )
+        if stem not in ("patchify", "soft"):
+            raise ValueError("stem must be 'patchify' or 'soft'")
+        self.stem_mode = stem
+        # 'soft' replaces the encoder's 4x4/stride-4 patchify with two
+        # stride-2 convs (see _SoftStem), fusing the genuine intermediate
+        # semantic stride-2 activation into half_skip -- which otherwise
+        # only ever sees raw RGB reprocessed from scratch, with no identity
+        # information at all.
+        self.soft_stem = _SoftStem(out_channels=96, mid_channels=48) if stem == "soft" else None
+        self.stem_projection = nn.Conv2d(48, 48, 1) if stem == "soft" else None
         self.refine_half = DecoderBlock(96, 48, 48)
         self.refine_full = DecoderBlock(48, 24, 32)
         self.auxiliary_head_4 = nn.Conv2d(96, classes, 1)
@@ -111,19 +187,31 @@ class FundusHighResolutionConvNeXtUNet(ConvNeXtUNet):
     def _primary_logits(self, features):
         return self.head(features)
 
-    def forward(self, image):
-        output_shape = image.shape[-2:]
+    def _encode(self, image):
         full_skip = self.high_resolution_full(image)
         half_skip = self.high_resolution_half(full_skip)
         encoder_input = (
             (image - self.image_mean) / self.image_std
             if self.normalize_input else image
         )
-        value, skips = encoder_input, []
-        for index, layer in enumerate(self.features):
+        skips = []
+        if self.soft_stem is not None:
+            value, stem_stride2 = self.soft_stem(encoder_input)
+            half_skip = half_skip + self.stem_projection(stem_stride2)
+            remaining_layers = enumerate(self.features[1:], start=1)
+        else:
+            value = encoder_input
+            remaining_layers = enumerate(self.features)
+        for index, layer in remaining_layers:
             value = layer(value)
             if index in (1, 3, 5, 7):
                 skips.append(value)
+        skips[3] = self._apply_global_context(skips[3])
+        return skips, full_skip, half_skip
+
+    def forward(self, image):
+        output_shape = image.shape[-2:]
+        skips, full_skip, half_skip = self._encode(image)
         scale_16 = self.decoder3(skips[3], skips[2])
         scale_8 = self.decoder2(scale_16, skips[1])
         scale_4 = self.decoder1(scale_8, skips[0])
@@ -180,9 +268,13 @@ class FundusHighResolutionToolUnionConvNeXtUNet(FundusHighResolutionConvNeXtUNet
 
     def __init__(
         self, classes: int, *, tool_indices: tuple[int, ...] | None = None, pretrained: bool = True,
-        deep_supervision: bool = True,
+        deep_supervision: bool = True, backbone: str = "tiny", global_context: bool = False,
+        stem: str = "patchify",
     ) -> None:
-        super().__init__(classes, pretrained=pretrained, deep_supervision=deep_supervision)
+        super().__init__(
+            classes, pretrained=pretrained, deep_supervision=deep_supervision,
+            backbone=backbone, global_context=global_context, stem=stem,
+        )
         tool_indices = tuple(range(1, classes)) if tool_indices is None else tool_indices
         if not tool_indices:
             raise ValueError("tool-union model requires at least one tool output")
@@ -199,9 +291,13 @@ class FundusHighResolutionToolExtentConvNeXtUNet(FundusHighResolutionConvNeXtUNe
 
     def __init__(
         self, classes: int, *, tool_indices: tuple[int, ...], pretrained: bool = True,
-        deep_supervision: bool = True,
+        deep_supervision: bool = True, backbone: str = "tiny", global_context: bool = False,
+        stem: str = "patchify",
     ) -> None:
-        super().__init__(classes, pretrained=pretrained, deep_supervision=deep_supervision)
+        super().__init__(
+            classes, pretrained=pretrained, deep_supervision=deep_supervision,
+            backbone=backbone, global_context=global_context, stem=stem,
+        )
         if not tool_indices:
             raise ValueError("tool-extent model requires tool indices")
         self.tool_indices = tuple(map(int, tool_indices))
@@ -243,14 +339,7 @@ class FundusHighResolutionToolExtentConvNeXtUNet(FundusHighResolutionConvNeXtUNe
         # Reproduce the parent feature path but retain final features for the
         # independent heads and return a structured training payload.
         output_shape = image.shape[-2:]
-        full_skip = self.high_resolution_full(image)
-        half_skip = self.high_resolution_half(full_skip)
-        encoder_input = (image - self.image_mean) / self.image_std
-        value, skips = encoder_input, []
-        for index, layer in enumerate(self.features):
-            value = layer(value)
-            if index in (1, 3, 5, 7):
-                skips.append(value)
+        skips, full_skip, half_skip = self._encode(image)
         scale_16 = self.decoder3(skips[3], skips[2])
         scale_8 = self.decoder2(scale_16, skips[1])
         scale_4 = self.decoder1(scale_8, skips[0])

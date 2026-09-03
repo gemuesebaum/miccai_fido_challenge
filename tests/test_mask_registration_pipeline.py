@@ -14,6 +14,7 @@ from fido_pipeline.mask_registration import (
     FinalDiceCandidateSelector,
     FundusToolTipCropper,
     GeometricTestTimeAugmentation,
+    ImagePair,
     MaskPair,
     MaskRegistrationPipeline,
     MaskRegistrationRecipe,
@@ -124,6 +125,43 @@ def test_fundus_tool_crop_restores_matches_to_full_coordinates() -> None:
     x0, y0, _, _ = report["crop_xyxy_full"]
     np.testing.assert_allclose(result.points_fixed[0], [10 + x0, 20 + y0])
     np.testing.assert_allclose(result.points_moving[0], [10, 20])
+
+
+def test_tool_tip_crop_expands_to_contain_required_class() -> None:
+    height, width = 1024, 1024
+    fixed = np.zeros((2, height, width), np.float32)
+    # A small cannula blob near the top-left, far from a large ILM region
+    # near the bottom-right -- a plain tip-centered 128x128 crop would not
+    # reach the ILM at all.
+    fixed[0, 50:70, 50:70] = 1
+    fixed[1, 700:780, 700:900] = 1
+    pair = MaskPair(
+        fixed, fixed, ("cannula", "ilm"),
+        metadata={"active_class_indices": (0, 1)},
+    )
+    images = ImagePair(np.zeros((height, width, 3), np.uint8), np.zeros((1, 1, 3), np.uint8))
+
+    baseline = FundusToolTipCropper((128, 128), threshold=0.5)
+    _, _, baseline_report = baseline.crop(pair, images)
+    x0, y0, x1, y1 = baseline_report["crop_xyxy_full"]
+    assert not (x0 <= 700 and y0 <= 700 and x1 >= 900 and y1 >= 780), (
+        "test setup invariant: the baseline crop must NOT already contain the ILM region"
+    )
+
+    expanding = FundusToolTipCropper(
+        (128, 128), threshold=0.5, must_contain_classes=("ilm",), contain_margin_px=10,
+    )
+    _, _, report = expanding.crop(pair, images)
+    ex0, ey0, ex1, ey1 = report["crop_xyxy_full"]
+    assert report["contained_classes"] == ("ilm",)
+    assert report["must_contain_classes"] == ("ilm",)
+    # Grown to fully contain the ILM bounding box (700:780, 700:900) + margin.
+    assert ex0 <= 700 - 10 and ey0 <= 700 - 10
+    assert ex1 >= 900 + 10 and ey1 >= 780 + 10
+    # Never shrinks below the original tip-centered box.
+    assert ex0 <= x0 and ey0 <= y0 and ex1 >= x1 and ey1 >= y1
+    # Stays within image bounds.
+    assert 0 <= ex0 and 0 <= ey0 and ex1 <= width and ey1 <= height
 
 
 def test_top_fraction_retains_highest_confidences() -> None:

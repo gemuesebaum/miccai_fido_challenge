@@ -30,6 +30,7 @@ class ClassAwareDiceRefiner(MaskHomographyRefiner):
         device: str | None = None,
         regularization: float = 1e-5,
         early_stopping_patience: int | None = 30,
+        squareness_weight: float = 0.0,
     ) -> None:
         self.moving_shape = moving_shape
         self.class_weights = dict(class_weights or {})
@@ -40,6 +41,7 @@ class ClassAwareDiceRefiner(MaskHomographyRefiner):
             device=device,
             regularization=regularization,
             early_stopping_patience=early_stopping_patience,
+            squareness_weight=squareness_weight,
         )
 
     def refine(self, pair: MaskPair, initial: RegistrationResult) -> RegistrationResult:

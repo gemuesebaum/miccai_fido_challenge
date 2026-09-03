@@ -20,7 +20,7 @@ from fido_pipeline.mask_registration import MaskPair, MaskRegistrationResult
 from fido_pipeline.training import RawMicroscopeAnnotationReader
 from fido_pipeline.visualization import CorrespondenceVisualizer
 
-from .bundle import SubmissionBundleBuilder
+from .bundle import SubmissionBundleBuilder, resolve_checkpoint
 from .factory import SubmissionPipelineFactory
 from .models import FidoPipelineResult
 
@@ -59,12 +59,29 @@ class TrainedPipelineIntegrationTester:
         oct_vessel_run: str | Path | None = None,
         oct_tools_run: str | Path | None = None,
         roma_repository: str | Path,
-        fundus_architecture: str = "fundus_high_resolution",
-        oct_architecture: str = "oct_legacy_square",
-        fundus_vessel_architecture: str = "fundus_high_resolution",
-        fundus_tools_architecture: str = "fundus_high_resolution",
-        oct_vessel_architecture: str = "oct_high_resolution",
-        oct_tools_architecture: str = "oct_high_resolution",
+        # None auto-infers the architecture (model class + backbone/
+        # global_context/stem/activation) from each run's own run.json --
+        # pass an explicit "fundus_high_resolution"-style string only to
+        # override that inference.
+        fundus_architecture: str | None = None,
+        oct_architecture: str | None = None,
+        fundus_vessel_architecture: str | None = None,
+        fundus_tools_architecture: str | None = None,
+        oct_vessel_architecture: str | None = None,
+        oct_tools_architecture: str | None = None,
+        # "best" (best.pt), "ema" (final_ema.pt), or "auto" (historical
+        # best/final/latest fallback), independently per category.
+        fundus_checkpoint: str = "best",
+        oct_checkpoint: str = "best",
+        fundus_vessel_checkpoint: str = "best",
+        fundus_tools_checkpoint: str = "best",
+        oct_vessel_checkpoint: str = "best",
+        oct_tools_checkpoint: str = "best",
+        # "object_consistency" (dilate/connected-component/majority-class,
+        # the historical default) or "passthrough" (raw independent
+        # per-class thresholds, no tool-identity arbitration at all).
+        postprocessing: str = "object_consistency",
+        keep_largest_component: bool = False,
         oct_class_mapping: Mapping[str, str] | None = None,
         scenario: str = "Scenario_10",
         maximum_cases: int = 10,
@@ -114,6 +131,8 @@ class TrainedPipelineIntegrationTester:
             self.references = references[: int(maximum_cases)]
         configuration = {
             "registration_recipe": recipe,
+            "postprocessing": postprocessing,
+            "keep_largest_component": keep_largest_component,
             "oct_class_mapping": dict(oct_class_mapping or {
                 "label_3": "vessels", "label_12": "forceps",
             }),
@@ -130,13 +149,17 @@ class TrainedPipelineIntegrationTester:
             })
             builder = SubmissionBundleBuilder(configuration=configuration)
             builder.add_fundus(
-                self._checkpoint(fundus_vessel_run), architecture=fundus_vessel_architecture,
+                resolve_checkpoint(fundus_vessel_run, fundus_vessel_checkpoint),
+                architecture=fundus_vessel_architecture,
             ).add_fundus(
-                self._checkpoint(fundus_tools_run), architecture=fundus_tools_architecture,
+                resolve_checkpoint(fundus_tools_run, fundus_tools_checkpoint),
+                architecture=fundus_tools_architecture,
             ).add_oct(
-                self._checkpoint(oct_vessel_run), architecture=oct_vessel_architecture,
+                resolve_checkpoint(oct_vessel_run, oct_vessel_checkpoint),
+                architecture=oct_vessel_architecture,
             ).add_oct(
-                self._checkpoint(oct_tools_run), architecture=oct_tools_architecture,
+                resolve_checkpoint(oct_tools_run, oct_tools_checkpoint),
+                architecture=oct_tools_architecture,
             )
             bundle = builder.build()
         else:
@@ -146,8 +169,12 @@ class TrainedPipelineIntegrationTester:
                 )
             bundle = (
                 SubmissionBundleBuilder(configuration=configuration)
-                .add_fundus(self._checkpoint(fundus_run), architecture=fundus_architecture)
-                .add_oct(self._checkpoint(oct_run), architecture=oct_architecture)
+                .add_fundus(
+                    resolve_checkpoint(fundus_run, fundus_checkpoint), architecture=fundus_architecture,
+                )
+                .add_oct(
+                    resolve_checkpoint(oct_run, oct_checkpoint), architecture=oct_architecture,
+                )
                 .build()
             )
         self.pipeline = SubmissionPipelineFactory(
@@ -326,16 +353,6 @@ class TrainedPipelineIntegrationTester:
             case_id=case.case_id, metadata={"source": "native_ground_truth_masks"},
         )
 
-    @staticmethod
-    def _checkpoint(run: str | Path) -> Path:
-        path = Path(run)
-        if path.is_file():
-            return path
-        for name in ("best.pt", "final.pt", "latest.pt"):
-            candidate = path / name
-            if candidate.is_file():
-                return candidate
-        raise FileNotFoundError(f"no best.pt, final.pt, or latest.pt below {path}")
 
 
 class PipelineIntegrationVisualizer:

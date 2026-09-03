@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 from fido_pipeline.training import (
+    ExclusiveClassSegmentationLoss,
     FundusSegmentationAugmentation, InMemoryNativeFundusDataset,
     InMemoryNativeOCTProjectionDataset, InMemoryOCTProjectionDataset,
     MultilabelSegmentationLoss, OCTTarget,
@@ -9,6 +10,8 @@ from fido_pipeline.training import (
     OCTTargetGenerator, OCTTargetStore, RawMicroscopeAnnotationReader,
     OCTSegmentationInferenceEngine, TrainingRunMonitor, apply_projection_mode,
     SegmentationTrainer, TrainerConfiguration, presence_balanced_sampler,
+    TipZoomCropd,
+    ToolConsistencyDiagnostics,
     ToolObjectConsistencyPostprocessor,
     SegmentationInferenceEngine,
     TrainingAugmentationAnalyzer, TargetSubsetDataset,
@@ -459,6 +462,53 @@ def test_tool_object_consistency_dilation_links_fragments_without_growing_mask()
     assert not result[3].any()
 
 
+def _two_cannula_components():
+    probability = np.zeros((5, 40, 40), np.float32)
+    probability[4, 2:10, 2:10] = .9  # 64 px, class 4 -> local tool index 2
+    probability[4, 30:33, 30:33] = .9  # 9 px, far enough apart to stay separate
+    return probability
+
+
+def test_keep_largest_component_drops_smaller_same_class_objects():
+    probability = _two_cannula_components()
+    postprocessor = ToolObjectConsistencyPostprocessor(
+        (2, 3, 4), minimum_component_pixels=1, discovery_dilation_radius_px=2,
+    )
+    result, diagnostics = postprocessor(
+        probability, object_consistency=True, keep_largest_component=True,
+        return_diagnostics=True,
+    )
+    assert isinstance(diagnostics, ToolConsistencyDiagnostics)
+    assert result[4, 2:10, 2:10].min() > 0
+    assert result[4, 30:33, 30:33].max() == 0
+    assert diagnostics.kept_mask[2, 5, 5]
+    assert diagnostics.discarded_mask[2, 31, 31]
+    assert not diagnostics.discarded_mask[2, 5, 5]
+
+
+def test_keep_largest_component_without_object_consistency_uses_plain_components():
+    probability = _two_cannula_components()
+    postprocessor = ToolObjectConsistencyPostprocessor(
+        (2, 3, 4), minimum_component_pixels=1, discovery_dilation_radius_px=2,
+    )
+    result = postprocessor(probability, object_consistency=False, keep_largest_component=True)
+    assert result[4, 2:10, 2:10].min() > 0
+    assert result[4, 30:33, 30:33].max() == 0
+
+
+def test_keep_largest_component_off_matches_prior_default_behavior():
+    probability = _two_cannula_components()
+    postprocessor = ToolObjectConsistencyPostprocessor(
+        (2, 3, 4), minimum_component_pixels=1, discovery_dilation_radius_px=2,
+    )
+    result = postprocessor(probability, object_consistency=True, keep_largest_component=False)
+    assert result[4, 2:10, 2:10].min() > 0
+    assert result[4, 30:33, 30:33].min() > 0
+    bare = postprocessor(probability)
+    assert isinstance(bare, np.ndarray)
+    assert np.array_equal(bare, result)
+
+
 def test_shared_inference_exposes_raw_tta_and_object_consistent_outputs():
     torch = pytest.importorskip("torch")
     model = torch.nn.Conv2d(3, 5, 1)
@@ -514,3 +564,94 @@ def test_high_resolution_convnext_produces_native_logits_and_auxiliaries():
     assert all(output.shape == (1, 5, 128, 128) for output in outputs)
     model.eval()
     assert model(source).shape == (1, 5, 128, 128)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"backbone": "small"},
+    {"global_context": True},
+    {"stem": "soft"},
+    {"backbone": "small", "global_context": True, "stem": "soft"},
+])
+def test_high_resolution_convnext_resolution_screen_variants_run(kwargs):
+    torch = pytest.importorskip("torch")
+    from fido_pipeline.training.models import FundusHighResolutionConvNeXtUNet
+    model = FundusHighResolutionConvNeXtUNet(3, pretrained=False, **kwargs)
+    source = torch.rand(1, 3, 64, 64)
+    model.eval()
+    with torch.no_grad():
+        output = model(source)
+    assert output.shape == (1, 3, 64, 64)
+    assert torch.isfinite(output).all()
+
+
+def test_exclusive_class_loss_tip_weight_is_a_noop_by_default():
+    torch = pytest.importorskip("torch")
+    logits = torch.randn(1, 3, 20, 20)
+    target = torch.zeros(1, 3, 20, 20)
+    target[0, 0, 2:18, 9:11] = 1.
+    loss = ExclusiveClassSegmentationLoss(class_weights=(1., 1., 1.))
+    _, metrics = loss(logits, target)
+    assert metrics["tool_object_tip_loss"].item() == 0.
+    assert metrics["tool_cldice_loss"].item() == 0.
+    assert metrics["tool_boundary_loss"].item() == 0.
+
+
+def test_exclusive_class_loss_tip_weight_emphasizes_tip_region():
+    torch = pytest.importorskip("torch")
+    logits = torch.randn(1, 3, 20, 20, requires_grad=True)
+    target = torch.zeros(1, 3, 20, 20)
+    target[0, 0, 2:18, 9:11] = 1.
+    loss = ExclusiveClassSegmentationLoss(
+        class_weights=(1., 1., 1.), tool_indices=(0, 1, 2), tool_object_tip_weight=0.5,
+    )
+    total, metrics = loss(logits, target)
+    assert metrics["tool_object_tip_loss"].item() != 0.
+    total.backward()
+    assert torch.isfinite(logits.grad).all()
+
+
+def test_exclusive_class_loss_tool_topology_terms_are_finite_and_backprop():
+    torch = pytest.importorskip("torch")
+    logits = torch.randn(1, 3, 20, 20, requires_grad=True)
+    target = torch.zeros(1, 3, 20, 20)
+    target[0, 0, 2:18, 9:11] = 1.
+    loss = ExclusiveClassSegmentationLoss(
+        class_weights=(1., 1., 1.), tool_indices=(0, 1, 2),
+        tool_cldice_weight=0.2, tool_boundary_weight=0.1,
+    )
+    total, metrics = loss(logits, target)
+    assert torch.isfinite(metrics["tool_cldice_loss"])
+    assert torch.isfinite(metrics["tool_boundary_loss"])
+    total.backward()
+    assert torch.isfinite(logits.grad).all()
+
+
+def test_tip_zoom_cropd_is_noop_at_zero_probability():
+    torch = pytest.importorskip("torch")
+    target = torch.zeros(3, 64, 64)
+    target[0, 5:60, 30:32] = 1.
+    data = {
+        "input": torch.rand(3, 64, 64), "target": target, "valid": torch.ones(1, 64, 64),
+    }
+    transform = TipZoomCropd(keys=("input", "target", "valid"), tool_indices=(0, 1, 2), probability=0.)
+    result = transform(data)
+    assert torch.equal(result["target"], data["target"])
+
+
+def test_tip_zoom_cropd_zooms_in_on_tip_region():
+    torch = pytest.importorskip("torch")
+    target = torch.zeros(3, 128, 128)
+    target[0, 10:118, 60:64] = 1.
+    data = {
+        "input": torch.rand(3, 128, 128), "target": target, "valid": torch.ones(1, 128, 128),
+    }
+    transform = TipZoomCropd(
+        keys=("input", "target", "valid"), tool_indices=(0, 1, 2),
+        probability=1., crop_size=64,
+    )
+    result = transform(data)
+    assert result["target"].shape == target.shape
+    assert result["input"].shape == data["input"].shape
+    # Zooming into a sub-window and upsampling back must not shrink the
+    # object's footprint relative to the original full-frame extent.
+    assert result["target"][0].sum() >= target[0].sum()

@@ -44,7 +44,8 @@ class SegmentationModelRegistryAnalyzer:
         scenario: str | None = None, case_count: int = 3,
         case_ids: Sequence[str] | None = None, random_seed: int = 17,
         device: str = "auto", tta: str = "none", threshold=None,
-        object_consistency: bool = True, object_discovery_dilation_px: int = 8,
+        object_consistency: bool = True, keep_largest_component: bool = False,
+        object_discovery_dilation_px: int = 8,
         input_mode: str = "all", checkpoint: str = "best.pt", show: bool = True,
     ) -> dict:
         analyzer = self.analyzer(model_id, checkpoint)
@@ -52,12 +53,14 @@ class SegmentationModelRegistryAnalyzer:
             tool_indices = tuple(
                 index for index, name in enumerate(analyzer.class_names)
                 if name in {"forceps", "endoilluminator", "cannula"}
-            ) if object_consistency else ()
+            ) if (object_consistency or keep_largest_component) else ()
             return analyzer.inspect_masks(
                 raw_root, split=split, scenario=scenario, case_count=case_count,
                 case_ids=case_ids, random_seed=random_seed, device=device, tta=tta,
                 threshold=threshold, input_mode=input_mode,
                 exclusive_class_indices=tool_indices,
+                object_consistency=object_consistency,
+                keep_largest_component=keep_largest_component,
                 object_discovery_dilation_px=object_discovery_dilation_px, show=show,
             )
         selected = self._select_fundus_cases(
@@ -67,6 +70,7 @@ class SegmentationModelRegistryAnalyzer:
             raw_root, split=split, case_count=len(selected), case_ids=selected,
             random_seed=random_seed, device=device, tta=tta, threshold=threshold,
             object_consistency=object_consistency,
+            keep_largest_component=keep_largest_component,
             object_discovery_dilation_px=object_discovery_dilation_px, show=show,
         )
 

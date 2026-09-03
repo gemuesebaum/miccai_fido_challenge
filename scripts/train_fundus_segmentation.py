@@ -107,6 +107,44 @@ def main() -> None:
         ),
         default="standard",
     )
+    parser.add_argument(
+        "--backbone", choices=("tiny", "small"), default="tiny",
+        help="ConvNeXt variant for the *ConvNeXtUNet model families (Small shares "
+        "Tiny's channel widths, only stage 3 goes 9->27 blocks).",
+    )
+    parser.add_argument(
+        "--global-context", action="store_true",
+        help="Broadcast a global-average-pooled summary of the deepest feature map "
+        "back into every spatial location there (*ConvNeXtUNet families only).",
+    )
+    parser.add_argument(
+        "--stem", choices=("patchify", "soft"), default="patchify",
+        help="'soft' replaces the encoder's 4x4/stride-4 patchify stem with two "
+        "stride-2 convs, fusing a genuine semantic stride-2 feature into the "
+        "high-resolution decoder's half-scale skip (high_resolution* variants only).",
+    )
+    parser.add_argument(
+        "--tool-object-tip-weight", type=float, default=0.0,
+        help="Extra per-pixel CE weight (background_softmax only) biased toward "
+        "each tool object's point farthest from the frame border -- a proxy for "
+        "the instrument tip, which is what should drive identity, not the handle.",
+    )
+    parser.add_argument("--tip-focus-strength", type=float, default=3.0)
+    parser.add_argument(
+        "--tool-cldice-weight", type=float, default=0.0,
+        help="clDice topology loss over the tool union (background_softmax only).",
+    )
+    parser.add_argument(
+        "--tool-boundary-weight", type=float, default=0.0,
+        help="Boundary-overlap loss over the tool union (background_softmax only).",
+    )
+    parser.add_argument(
+        "--tip-zoom-probability", type=float, default=0.0,
+        help="Probability of replacing a full-frame tool sample with a crop zoomed "
+        "on the tip proxy above, upsampled back to full frame size (tools_no_ilm "
+        "with --spatial-strategy full only; purely additive to full-frame samples).",
+    )
+    parser.add_argument("--tip-zoom-crop-size", type=int, default=384)
     args = parser.parse_args()
     # Tools need the complete frame to judge full instrument extent -- a
     # random crop could cut off the object the identity decision depends on.
@@ -196,6 +234,8 @@ def main() -> None:
         categories=(
             ("ilm", "major_vessel") if args.segmentation_task == "vessel_ilm" else None
         ),
+        tip_zoom_probability=args.tip_zoom_probability,
+        tip_zoom_crop_size=args.tip_zoom_crop_size,
     )
     train_loader = DataLoader(
         training_dataset, shuffle=True, **loader_settings,
@@ -229,6 +269,32 @@ def main() -> None:
     model_arguments = dict(pretrained=not args.no_pretrained)
     if args.model_variant == "sam2_unet":
         model_arguments["checkpoint_path"] = args.sam2_checkpoint
+    convnext_variants = (
+        "standard", "high_resolution", "high_resolution_tool_union", "high_resolution_tool_extent",
+    )
+    high_resolution_variants = (
+        "high_resolution", "high_resolution_tool_union", "high_resolution_tool_extent",
+    )
+    if args.model_variant in convnext_variants:
+        model_arguments["backbone"] = args.backbone
+        model_arguments["global_context"] = args.global_context
+    elif args.backbone != "tiny" or args.global_context:
+        parser.error("--backbone/--global-context only apply to *ConvNeXtUNet model variants")
+    if args.model_variant in high_resolution_variants:
+        model_arguments["stem"] = args.stem
+    elif args.stem != "patchify":
+        parser.error("--stem only applies to high_resolution* model variants")
+    if args.tip_zoom_probability and not (
+        args.segmentation_task == "tools_no_ilm" and effective_spatial_strategy == "full"
+    ):
+        parser.error("--tip-zoom-probability requires tools_no_ilm with the full spatial strategy")
+    if (
+        args.tool_object_tip_weight or args.tool_cldice_weight or args.tool_boundary_weight
+    ) and args.loss_profile != "background_softmax":
+        parser.error(
+            "--tool-object-tip-weight/--tool-cldice-weight/--tool-boundary-weight "
+            "only apply to loss-profile=background_softmax"
+        )
     if args.model_variant in (
         "high_resolution_tool_union", "high_resolution_tool_extent", "nnunet_v2_tool_extent",
     ):
@@ -256,6 +322,11 @@ def main() -> None:
         class_weights=selected_weights,
         background_weight=args.background_weight,
         deep_supervision_weights=deep_supervision_weights,
+        tool_indices=tool_indices,
+        tool_object_tip_weight=args.tool_object_tip_weight,
+        tip_focus_strength=args.tip_focus_strength,
+        tool_cldice_weight=args.tool_cldice_weight,
+        tool_boundary_weight=args.tool_boundary_weight,
     ) if args.loss_profile == "background_softmax" else MultilabelSegmentationLoss(
         class_weights=selected_weights,
         vessel_index=dataset.class_names.index("vessels") if has_vessels else 0,
@@ -324,6 +395,9 @@ def main() -> None:
                 f"fundus_{args.model_variant}"
             ),
             "model_variant": args.model_variant,
+            "backbone": args.backbone,
+            "global_context": args.global_context,
+            "stem": args.stem,
             "upstream_model": ({
                 "repository": FSGNet.upstream_repository,
                 "commit": FSGNet.upstream_commit,
@@ -350,6 +424,10 @@ def main() -> None:
                 "background_weight": (
                     args.background_weight if args.loss_profile == "background_softmax" else None
                 ),
+                "tool_object_tip_weight": args.tool_object_tip_weight,
+                "tip_focus_strength": args.tip_focus_strength,
+                "tool_cldice_weight": args.tool_cldice_weight,
+                "tool_boundary_weight": args.tool_boundary_weight,
             },
             "raw_root": str(args.raw.resolve()),
             "semantic_mask_cache": str(args.mask_cache.resolve()),
@@ -371,6 +449,8 @@ def main() -> None:
                 "patch_shape": list(training_shape),
                 "crop_enabled": args.segmentation_task != "tools",
                 "full_frame_preserved": small_object_task,
+                "tip_zoom_probability": args.tip_zoom_probability,
+                "tip_zoom_crop_size": args.tip_zoom_crop_size,
                 "sampling_regime": args.sampling_regime,
                 "structured_categories": (
                     ["tool", "major_vessel", "thin_vessel", "context"]

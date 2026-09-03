@@ -58,6 +58,7 @@ class FundusTrainingRunAnalyzer:
     def analyze(
         self, raw_root: str | Path | None = None, *, split: str = "test", device: str = "auto",
         tta: str = "none", object_consistency: bool = True,
+        keep_largest_component: bool = False,
         threshold: float | None = None, representative_score: str = "mean_present_dice",
         object_discovery_dilation_px: int = 8,
         qualitative_cases: int = 3, case_ids: Sequence[str] | None = None,
@@ -74,7 +75,8 @@ class FundusTrainingRunAnalyzer:
         if raw_root is not None and (qualitative_cases > 0 or case_ids):
             rows = self.evaluate_split(
                 raw_root, split=split, device=device, tta=tta,
-                object_consistency=object_consistency, threshold=threshold,
+                object_consistency=object_consistency,
+                keep_largest_component=keep_largest_component, threshold=threshold,
                 object_discovery_dilation_px=object_discovery_dilation_px,
                 maximum_cases=qualitative_cases, case_ids=case_ids,
                 random_seed=random_seed,
@@ -119,6 +121,7 @@ class FundusTrainingRunAnalyzer:
     def inspect_masks(
         self, raw_root: str | Path, *, split: str = "test", device: str = "auto",
         tta: str = "none", object_consistency: bool = True,
+        keep_largest_component: bool = False,
         threshold: float | None = None, case_count: int = 3,
         case_ids: Sequence[str] | None = None, random_seed: int = 0,
         object_discovery_dilation_px: int = 8, show: bool = True,
@@ -126,7 +129,8 @@ class FundusTrainingRunAnalyzer:
         """Infer and display masks for only a small requested set of cases."""
         rows = self.evaluate_split(
             raw_root, split=split, device=device, tta=tta,
-            object_consistency=object_consistency, threshold=threshold,
+            object_consistency=object_consistency,
+            keep_largest_component=keep_largest_component, threshold=threshold,
             object_discovery_dilation_px=object_discovery_dilation_px,
             maximum_cases=case_count, case_ids=case_ids, random_seed=random_seed,
         )
@@ -142,6 +146,7 @@ class FundusTrainingRunAnalyzer:
     def evaluate_split(
         self, raw_root: str | Path, *, split: str = "test", device: str = "auto",
         tta: str = "none", object_consistency: bool = True,
+        keep_largest_component: bool = False,
         threshold: float | None = None,
         object_discovery_dilation_px: int = 8,
         maximum_cases: int | None = None, case_ids: Sequence[str] | None = None,
@@ -186,17 +191,29 @@ class FundusTrainingRunAnalyzer:
                 for index, name in enumerate(self.class_names)
             }
         )
-        # background_softmax's own single softmax already resolves tool
-        # identity exclusively per pixel -- the object-consistency
-        # postprocessor exists to arbitrate overlaps between *independent*
-        # per-class sigmoids and would be a no-op at best here.
+        # background_softmax's own single softmax already makes each pixel's
+        # raw class exclusive, but neighboring pixels within one physical
+        # object can still disagree at the margins -- object consistency's
+        # dilate/connected-component/majority-class unification is still
+        # meaningful there, so it stays tied to the requested flag regardless
+        # of loss profile. background_softmax only changes the activation
+        # used to decode probabilities below.
         background_softmax = self.metadata.get("loss_profile") == "background_softmax"
-        tool_indices = () if background_softmax else tuple(
+        tool_indices = tuple(
             self.class_names.index(name) for name in ("forceps", "endoilluminator", "cannula")
             if name in self.class_names
         )
+        # Tiled sliding-window inference only matches training for runs
+        # actually trained on random crops (spatial_strategy="sliding", e.g.
+        # vessel_ilm). Tools runs are trained spatial_strategy="full" -- the
+        # whole native frame in one forward pass, precisely because identity
+        # needs global context (the handle looks the same across every tool
+        # class) -- so tiling them here at eval time would cut that context
+        # apart mid-object and is not what the model was ever trained to see.
+        # Mirrors specialist_pair_analysis.py's identical fundus check.
+        roi_size = (512, 512) if self.metadata.get("spatial_strategy") == "sliding" else None
         engine = SegmentationInferenceEngine(
-            model, device=device, roi_size=(512, 512), overlap=.5,
+            model, device=device, roi_size=roi_size, overlap=.5,
             window_batch_size=4, tta=tta, thresholds=resolved_thresholds,
             exclusive_class_indices=tool_indices,
             object_discovery_dilation_px=object_discovery_dilation_px,
@@ -210,7 +227,10 @@ class FundusTrainingRunAnalyzer:
         rows, self._predictions = [], {}
         for index in indices:
             sample = self._dataset[index]
-            prediction = engine.predict(sample["input"], object_consistency=object_consistency)
+            prediction = engine.predict(
+                sample["input"], object_consistency=object_consistency,
+                keep_largest_component=keep_largest_component,
+            )
             self._predictions[sample["case_id"]] = prediction
             dataset_names = tuple(self._dataset.class_names)
             target = np.stack([
@@ -232,6 +252,8 @@ class FundusTrainingRunAnalyzer:
                 "mean_present_dice": float(dice[present].mean()) if present.any() else float(dice.mean()),
                 "vessel_dice": vessel_dice,
                 "tta": tta, "object_consistency": prediction.object_consistency,
+                "keep_largest_component": prediction.keep_largest_component,
+                "inference_mode": "sliding_window_512" if roi_size is not None else "full_frame",
             })
         self.case_results = sorted(rows, key=lambda row: row["case_id"])
         return self.case_results
@@ -546,19 +568,33 @@ class FundusTrainingRunAnalyzer:
             selected = self.representative_cases(score=score)
         else:
             selected = {f"sample {index + 1}": row for index, row in enumerate(results)}
-        columns = 4
+        stored_predictions = {
+            quality: self._predictions.get(self._dataset[result["index"]]["case_id"])
+            for quality, result in selected.items()
+        }
+        show_before_after = any(
+            stored is not None and (stored.object_consistency or stored.keep_largest_component)
+            for stored in stored_predictions.values()
+        )
+        show_tool_consistency = any(
+            stored is not None and stored.tool_diagnostics is not None
+            for stored in stored_predictions.values()
+        )
+        columns = 4 + int(show_before_after) + int(show_tool_consistency)
         figsize = figsize or (4.5 * columns, 4.2 * len(selected))
         figure, axes = plt.subplots(len(selected), columns, figsize=figsize, squeeze=False)
         for row_index, (quality, result) in enumerate(selected.items()):
             sample = self._dataset[result["index"]]
-            stored = self._predictions.get(sample["case_id"])
+            stored = stored_predictions[quality]
             if stored is None:
                 source = torch.from_numpy(sample["input"])[None].to(self._device)
                 probability = torch.sigmoid(self._model(source))[0].cpu().numpy()
                 prediction = probability >= threshold
+                raw_prediction = prediction
             else:
                 probability = stored.probability
                 prediction = stored.mask
+                raw_prediction = stored.raw_mask
             image = np.moveaxis(sample["input"], 0, -1)
             dataset_names = tuple(self._dataset.class_names)
             truth = np.stack([
@@ -567,17 +603,43 @@ class FundusTrainingRunAnalyzer:
             ]) >= .5
             truth_color = self._color_mask(truth)
             prediction_color = self._color_mask(prediction)
-            axes[row_index, 0].imshow(image); axes[row_index, 0].set_title(f"{quality}: {sample['case_id']}\n{score}={result[score]:.3f}")
-            axes[row_index, 1].imshow(truth_color); axes[row_index, 1].set_title("Ground truth")
-            axes[row_index, 2].imshow(prediction_color); axes[row_index, 2].set_title("Prediction")
-            axes[row_index, 3].imshow(image)
-            axes[row_index, 3].imshow(prediction_color, alpha=.55)
+            column = 0
+            axes[row_index, column].imshow(image)
+            axes[row_index, column].set_title(f"{quality}: {sample['case_id']}\n{score}={result[score]:.3f}")
+            column += 1
+            axes[row_index, column].imshow(truth_color); axes[row_index, column].set_title("Ground truth")
+            column += 1
+            if show_before_after:
+                axes[row_index, column].imshow(self._color_mask(raw_prediction))
+                axes[row_index, column].set_title("Prediction\n(before postprocessing)")
+                column += 1
+            axes[row_index, column].imshow(prediction_color)
+            axes[row_index, column].set_title(
+                "Prediction\n(after postprocessing)" if show_before_after else "Prediction"
+            )
+            column += 1
+            axes[row_index, column].imshow(image)
+            axes[row_index, column].imshow(prediction_color, alpha=.55)
             detail = (
                 f"vessel Dice={result['vessel_dice']:.3f}"
                 if result.get("vessel_dice") is not None
                 else f"mean present Dice={result['mean_present_dice']:.3f}"
             )
-            axes[row_index, 3].set_title(f"Prediction overlay\n{detail}")
+            axes[row_index, column].set_title(f"Prediction overlay\n{detail}")
+            column += 1
+            if show_tool_consistency:
+                if stored is not None and stored.tool_diagnostics is not None:
+                    axes[row_index, column].imshow(image, alpha=.5)
+                    axes[row_index, column].imshow(self._tool_consistency_panel(stored.tool_diagnostics), alpha=.75)
+                    axes[row_index, column].set_title(
+                        "Undilated tool mask\nkept (green) vs discarded (red)"
+                    )
+                else:
+                    axes[row_index, column].text(
+                        .5, .5, "No tool-consistency\ndiagnostics for this case",
+                        ha="center", va="center", transform=axes[row_index, column].transAxes,
+                    )
+                column += 1
             for axis in axes[row_index]: axis.axis("off")
         figure.tight_layout()
         return figure
@@ -589,6 +651,22 @@ class FundusTrainingRunAnalyzer:
             color[channel] += self.COLORS[index % len(self.COLORS)]
             count[channel] += 1
         return color / np.maximum(count[..., None], 1)
+
+    @staticmethod
+    def _tool_consistency_panel(diagnostics) -> np.ndarray:
+        """RGBA overlay: undilated tool pixels colored by kept/discarded.
+
+        The kept/discarded split comes from the largest-component decision,
+        which used dilated components whenever object consistency ran, but
+        the drawn extent is always ``diagnostics.undilated_mask`` -- dilation
+        never enlarges the geometry shown here.
+        """
+        kept = diagnostics.kept_mask.any(axis=0)
+        discarded = diagnostics.discarded_mask.any(axis=0)
+        panel = np.zeros((*kept.shape, 4), dtype=np.float32)
+        panel[kept] = (.20, 1.00, .30, 1.0)
+        panel[discarded] = (1.00, .20, .20, 1.0)
+        return panel
 
     def _require_case_results(self) -> list[dict]:
         if self.case_results is None:

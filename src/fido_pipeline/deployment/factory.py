@@ -13,7 +13,7 @@ from fido_pipeline.mask_registration import (
     VesselFirstRegistrationPolicy,
 )
 from fido_pipeline.training.models import (
-    FundusConvNeXtUNet, FundusHighResolutionConvNeXtUNet,
+    ConvNeXtUNet, FundusConvNeXtUNet, FundusHighResolutionConvNeXtUNet,
     FundusHighResolutionToolUnionConvNeXtUNet,
     FundusHighResolutionToolExtentConvNeXtUNet, FSGNet,
     FundusNNUNetV2, FundusNNUNetV2ClassRefine, FundusNNUNetV2VesselRest,
@@ -23,7 +23,10 @@ from fido_pipeline.training.datasets import oct_projection_specs_from_names
 
 from .pipeline import FidoRegistrationPipeline
 from .preprocessing import FundusPreprocessor, OCTProjectionPreprocessor
-from .providers import CompositeMaskProvider, SemanticMaskProvider, TorchSegmentationPredictor
+from .providers import (
+    CompositeMaskProvider, PassthroughProbabilityPostprocessor, SemanticMaskProvider,
+    TorchSegmentationPredictor,
+)
 
 
 DEFAULT_CLASSES = ("vessels", "ilm", "forceps", "endoilluminator", "cannula")
@@ -64,6 +67,11 @@ class SubmissionPipelineFactory:
             raise ValueError("unsupported submission model bundle schema")
         configuration = dict(bundle.get("configuration", {}))
         output_classes = tuple(configuration.get("output_class_names", DEFAULT_CLASSES))
+        # "object_consistency" (default, matches historical behavior) or
+        # "passthrough" -- swappable per SemanticMaskProvider's injectable
+        # ProbabilityPostprocessor; keep_largest_component layers onto either.
+        postprocessing = configuration.get("postprocessing", "object_consistency")
+        keep_largest_component = bool(configuration.get("keep_largest_component", False))
         fundus = self._provider(
             bundle["fundus_models"], preprocessor=FundusPreprocessor(),
             output_classes=output_classes,
@@ -71,6 +79,7 @@ class SubmissionPipelineFactory:
             class_mapping=configuration.get("fundus_class_mapping"),
             source_to_mask=None,
             tta=configuration.get("fundus_tta", "none"),
+            postprocessing=postprocessing, keep_largest_component=keep_largest_component,
         )
         oct_shape = tuple(configuration.get("oct_mask_shape", (512, 512)))
         oct_models = bundle["oct_models"]
@@ -84,6 +93,7 @@ class SubmissionPipelineFactory:
             class_mapping=configuration.get("oct_class_mapping"),
             source_to_mask=self._normalized_oct_to_mask,
             tta=configuration.get("oct_tta", "none"),
+            postprocessing=postprocessing, keep_largest_component=keep_largest_component,
         )
         recipe_name = configuration.get("registration_recipe", "hpo_winner_auc06740")
         registration = RecipeRegistry().build(
@@ -116,6 +126,7 @@ class SubmissionPipelineFactory:
     def _provider(
         self, model_specs, *, preprocessor, output_classes, output_shape,
         class_mapping, source_to_mask, tta,
+        postprocessing="object_consistency", keep_largest_component=False,
     ):
         groups: dict[tuple[str, ...], list[dict]] = {}
         for specification in model_specs:
@@ -125,6 +136,7 @@ class SubmissionPipelineFactory:
                 model_specs, preprocessor=preprocessor,
                 output_classes=output_classes, output_shape=output_shape,
                 class_mapping=class_mapping, source_to_mask=source_to_mask, tta=tta,
+                postprocessing=postprocessing, keep_largest_component=keep_largest_component,
             )
         specialists = []
         for names, specifications in groups.items():
@@ -136,12 +148,14 @@ class SubmissionPipelineFactory:
                 specifications, preprocessor=preprocessor,
                 output_classes=output_classes, output_shape=output_shape,
                 class_mapping=mapping, source_to_mask=source_to_mask, tta=tta,
+                postprocessing=postprocessing, keep_largest_component=keep_largest_component,
             ))
         return CompositeMaskProvider(specialists)
 
     def _homogeneous_provider(
         self, model_specs, *, preprocessor, output_classes, output_shape,
         class_mapping, source_to_mask, tta,
+        postprocessing="object_consistency", keep_largest_component=False,
     ):
         predictors = []
         class_names = None
@@ -164,6 +178,14 @@ class SubmissionPipelineFactory:
                     index for index, name in enumerate(names)
                     if name in {"forceps", "endoilluminator", "cannula"}
                 )
+            if issubclass(model_type, ConvNeXtUNet):
+                # Resolution/tip-robustness screen additions -- default to
+                # exactly the historical construction when a run predates
+                # them (see SubmissionBundleBuilder._model_spec).
+                model_arguments["backbone"] = specification.get("backbone", "tiny")
+                model_arguments["global_context"] = specification.get("global_context", False)
+            if issubclass(model_type, FundusHighResolutionConvNeXtUNet):
+                model_arguments["stem"] = specification.get("stem", "patchify")
             model = model_type(len(names), **model_arguments)
             model.load_state_dict(specification["state_dict"], strict=True)
             roi_size = specification.get("roi_size") or output_shape
@@ -173,6 +195,7 @@ class SubmissionPipelineFactory:
                 overlap=float(specification.get("overlap", .5)),
                 window_batch_size=int(specification.get("window_batch_size", 4)),
                 tta=tta,
+                activation=specification.get("activation", "sigmoid"),
                 # OCT specialists were trained after deterministic square
                 # resampling. Fundus sliding-window models must instead retain
                 # the full native frame and are therefore left unresized.
@@ -188,6 +211,8 @@ class SubmissionPipelineFactory:
             name for name in ("forceps", "endoilluminator", "cannula")
             if name in output_classes and name in mapped_outputs
         )
+        if postprocessing not in ("object_consistency", "passthrough"):
+            raise ValueError("postprocessing must be 'object_consistency' or 'passthrough'")
         return SemanticMaskProvider(
             preprocessor=preprocessor, predictors=predictors,
             class_names=class_names, output_class_names=output_classes,
@@ -197,6 +222,13 @@ class SubmissionPipelineFactory:
             ),
             exclusive_tool_classes=tool_classes,
             object_discovery_dilation_px=8,
+            keep_largest_component=keep_largest_component,
+            # None (object_consistency) lets SemanticMaskProvider build its
+            # default ToolConsistencyProbabilityPostprocessor when tool
+            # classes are present -- explicit Passthrough overrides that.
+            postprocessor=(
+                PassthroughProbabilityPostprocessor() if postprocessing == "passthrough" else None
+            ),
             source_to_mask=source_to_mask,
         )
 
