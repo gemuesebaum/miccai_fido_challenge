@@ -169,3 +169,67 @@ class FundusNNUNetV2ClassRefine(FundusNNUNetV2):
             zip(self.decoder.auxiliary_heads, values[:-1], strict=True)
         ]
         return (refined, *reversed(auxiliaries))
+
+
+class FundusNNUNetV2ToolExtent(FundusNNUNetV2):
+    """Residual-encoder nnU-Net v2 with independent tool extent, identity and
+    boundary supervision, mirroring FundusHighResolutionToolExtentConvNeXtUNet.
+
+    Inference still returns the canonical class logits expected everywhere in
+    deployment. Training additionally returns explicit auxiliary logits so
+    complete shape and object identity no longer have to compete in one head.
+    """
+
+    def __init__(
+        self, classes: int, *, tool_indices: tuple[int, ...], pretrained: bool = False,
+        deep_supervision: bool = True,
+    ) -> None:
+        super().__init__(classes, pretrained=pretrained, deep_supervision=deep_supervision)
+        if not tool_indices:
+            raise ValueError("tool-extent model requires tool indices")
+        self.tool_indices = tuple(map(int, tool_indices))
+        head_channels = self.channels[0]
+        self.extent_head = nn.Sequential(
+            nn.Conv2d(head_channels, 24, 3, padding=1, bias=True),
+            _normalization(24), nn.LeakyReLU(.01, inplace=True), nn.Conv2d(24, 1, 1),
+        )
+        self.boundary_head = nn.Sequential(
+            nn.Conv2d(head_channels, 16, 3, padding=1, bias=True),
+            _normalization(16), nn.LeakyReLU(.01, inplace=True), nn.Conv2d(16, 1, 1),
+        )
+
+    def forward(self, image):
+        values = self.decoder.forward_features(self.encode(image))
+        final = values[-1]
+        class_logits = self.decoder.head(final)
+        extent = self.extent_head(final).to(dtype=class_logits.dtype)
+        identity = class_logits[:, self.tool_indices]
+        conditioned = (
+            extent + F.log_softmax(identity, dim=1)
+        ).to(dtype=class_logits.dtype)
+        # Do not use indexed in-place assignment here, matching the ConvNeXt
+        # variant: MONAI MetaTensor under CUDA autocast can promote the
+        # right-hand side to float32 while the destination remains float16.
+        tool_position = {
+            class_index: local_index
+            for local_index, class_index in enumerate(self.tool_indices)
+        }
+        primary = torch.cat(tuple(
+            conditioned[:, tool_position[index]:tool_position[index] + 1]
+            if index in tool_position else class_logits[:, index:index + 1]
+            for index in range(class_logits.shape[1])
+        ), dim=1)
+        if not self.training:
+            return primary
+        boundary = self.boundary_head(final)
+        auxiliaries = ()
+        if self.deep_supervision:
+            auxiliaries = tuple(reversed([
+                F.interpolate(head(value), size=image.shape[-2:], mode="bilinear", align_corners=False)
+                for head, value in zip(self.decoder.auxiliary_heads, values[:-1], strict=True)
+            ]))
+        return {
+            "logits": primary, "deep_supervision": auxiliaries,
+            "tool_extent_logits": extent, "tool_identity_logits": identity,
+            "tool_boundary_logits": boundary,
+        }

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Mapping
+from typing import Mapping, Sequence
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -12,11 +12,11 @@ import torch
 from torch.nn import functional as F
 
 from .augmentation import apply_projection_mode
-from .datasets import InMemoryNativeOCTProjectionDataset, oct_projection_preset
+from .datasets import InMemoryNativeOCTProjectionDataset, TargetSubsetDataset, oct_projection_preset
 from .models import (
     FundusHighResolutionConvNeXtUNet, FundusHighResolutionToolUnionConvNeXtUNet,
     FundusHighResolutionToolExtentConvNeXtUNet, FSGNet,
-    FundusNNUNetV2,
+    FundusNNUNetV2, FundusNNUNetV2ToolExtent,
     OCTEnfaceConvNeXtUNet,
 )
 from .segmentation_inference import SegmentationInferenceEngine
@@ -30,8 +30,9 @@ class OCTTrainingRunAnalyzer:
         (1.00, .75, .15), (.85, .25, 1.00), (.15, 1.00, 1.00),
     ], dtype=np.float32)
 
-    def __init__(self, run_directory: str | Path) -> None:
+    def __init__(self, run_directory: str | Path, checkpoint_name: str = "best.pt") -> None:
         self.run_directory = Path(run_directory).resolve()
+        self.checkpoint_name = checkpoint_name
         self.metadata = self._read_json("run.json")
         history_path = self.run_directory / "history.json"
         metrics_path = self.run_directory / "metrics.jsonl"
@@ -109,8 +110,42 @@ class OCTTrainingRunAnalyzer:
             "test_metrics": None if self.test is None else self.test.get("metrics"),
         }
 
+    def analyze_metadata(self, *, show: bool = True) -> dict:
+        """Show stored training and test results without rerunning inference."""
+        report = {
+            "summary": self.summary(),
+            "learning_curves": self.plot_learning_curves(),
+        }
+        if self.test is not None and self.test.get("metrics", {}).get("dice_by_class"):
+            report["stored_test_metrics"] = self.plot_final_metrics()
+        if show:
+            from IPython.display import display
+            display(report["summary"])
+            display(report["learning_curves"])
+            if "stored_test_metrics" in report:
+                display(report["stored_test_metrics"])
+        return report
+
+    def plot_final_metrics(self, *, hard: bool = True, figsize=(11, 5)):
+        metrics = {} if self.test is None else self.test.get("metrics", {})
+        key = "hard_dice_by_class" if hard else "dice_by_class"
+        values = metrics.get(key) or metrics.get("dice_by_class", {})
+        if not values:
+            raise ValueError("run contains no stored per-class test Dice")
+        figure, axis = plt.subplots(figsize=figsize)
+        names, scores = tuple(values), tuple(values.values())
+        bars = axis.bar(names, scores)
+        axis.bar_label(bars, fmt="%.3f", padding=3)
+        axis.set(
+            title=f"Stored test {'hard' if hard else 'soft'} Dice",
+            ylabel="Dice", ylim=(0, 1),
+        )
+        axis.tick_params(axis="x", rotation=25)
+        figure.tight_layout()
+        return figure
+
     def _checkpoint_metadata(self) -> dict:
-        path = self.run_directory / "best.pt"
+        path = self.run_directory / self.checkpoint_name
         if not path.is_file():
             return {}
         checkpoint = torch.load(path, map_location="cpu", weights_only=False)
@@ -125,14 +160,18 @@ class OCTTrainingRunAnalyzer:
             raise ValueError("run has no epoch history")
         epochs = np.asarray([row["epoch"] for row in self.history])
         figure, axes = plt.subplots(2, 2, figsize=figsize)
-        for split, style in (("train", "-"), ("validation", "-")):
+        available_splits = tuple(
+            split for split in ("train", "validation")
+            if any(split in row for row in self.history)
+        )
+        for split in available_splits:
             axes[0, 0].plot(
                 epochs, [row[split]["loss"] for row in self.history],
-                style, label=split,
+                "-", label=split,
             )
             axes[0, 1].plot(
                 epochs, [row[split]["mean_dice"] for row in self.history],
-                style, label=split,
+                "-", label=split,
             )
         if all("validation_ema" in row for row in self.history):
             axes[0, 1].plot(
@@ -142,19 +181,23 @@ class OCTTrainingRunAnalyzer:
         axes[0, 0].set(title="Loss", xlabel="Epoch", ylabel="Loss")
         axes[0, 1].set(title="Mean soft Dice", xlabel="Epoch", ylabel="Dice", ylim=(0, 1))
         axes[0, 0].legend(); axes[0, 1].legend()
+        validation_rows = [(row["epoch"], row["validation"]) for row in self.history if "validation" in row]
+        validation_epochs = [epoch for epoch, _ in validation_rows]
         for name in self.class_names:
-            axes[1, 0].plot(
-                epochs,
-                [row["validation"].get("dice_by_class", {}).get(name, np.nan)
-                 for row in self.history], label=name,
-            )
+            axes[1, 0].plot(validation_epochs, [
+                row.get("dice_by_class", {}).get(name, np.nan) for _, row in validation_rows
+            ], label=name)
         axes[1, 0].set(
             title="Validation Dice by native OCT label", xlabel="Epoch",
             ylabel="Dice", ylim=(0, 1),
         )
-        axes[1, 0].legend(fontsize=8, ncol=2)
-        scores = [row["validation"].get("selection_score", np.nan) for row in self.history]
-        axes[1, 1].plot(epochs, scores, label="standard")
+        if validation_rows:
+            axes[1, 0].legend(fontsize=8, ncol=2)
+        else:
+            for axis in axes[1]:
+                axis.text(.5, .5, "Not recorded\n(all-data training)", ha="center", va="center", transform=axis.transAxes)
+        scores = [row.get("selection_score", np.nan) for _, row in validation_rows]
+        axes[1, 1].plot(validation_epochs, scores, label="standard")
         if all("validation_ema" in row for row in self.history):
             axes[1, 1].plot(
                 epochs, [row["validation_ema"].get("selection_score", np.nan)
@@ -174,37 +217,94 @@ class OCTTrainingRunAnalyzer:
         input_mode: str = "all", progress=None, tta: str = "none",
         exclusive_class_indices: tuple[int, ...] = (),
         object_discovery_dilation_px: int = 8,
+        maximum_cases: int | None = None,
+        case_ids: Sequence[str] | None = None,
+        random_seed: int = 0,
+        scenario: str | None = None,
     ) -> list[dict]:
-        if split not in {"training", "validation", "test"}:
-            raise ValueError("split must be training, validation, or test")
-        checkpoint = torch.load(
-            self.run_directory / "best.pt", map_location="cpu", weights_only=False,
-        )
+        if split not in {"training", "validation", "test", "all"}:
+            raise ValueError("split must be training, validation, test, or all")
+        checkpoint_path = self.run_directory / self.checkpoint_name
+        if not checkpoint_path.is_file():
+            raise FileNotFoundError(f"checkpoint not found: {checkpoint_path}")
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
         configuration = checkpoint.get("configuration", {})
         checkpoint_names = tuple(configuration.get("class_names", self.class_names))
         if not checkpoint_names:
             raise ValueError("checkpoint does not identify its output classes")
         self.class_names = checkpoint_names
-        wanted = tuple(self.metadata.get(f"{split}_case_ids", ()))
-        if not wanted:
+        recorded = (
+            tuple(dict.fromkeys(
+                case_id
+                for name in ("training", "validation", "test")
+                for case_id in self.metadata.get(f"{name}_case_ids", ())
+            ))
+            if split == "all" else tuple(self.metadata.get(f"{split}_case_ids", ()))
+        )
+        if not recorded:
             raise ValueError(f"run metadata contains no {split}_case_ids")
+        eligible = tuple(
+            case_id for case_id in recorded
+            if scenario is None or case_id.lower().startswith(scenario.lower() + "_")
+        )
+        if not eligible:
+            raise ValueError(f"run contains no {split} cases for scenario={scenario!r}")
+        if case_ids is not None:
+            unknown = set(case_ids) - set(eligible)
+            if unknown:
+                raise ValueError(f"case IDs are outside the requested run subset: {sorted(unknown)}")
+            wanted = tuple(dict.fromkeys(case_ids))
+        elif maximum_cases is not None and maximum_cases < len(eligible):
+            if maximum_cases <= 0:
+                return []
+            wanted = tuple(np.random.default_rng(random_seed).choice(
+                eligible, size=maximum_cases, replace=False,
+            ).tolist())
+        else:
+            wanted = eligible
         label_ids = self.metadata.get("native_label_ids")
+        semantic_mask_cache = None
         if not label_ids:
-            try:
-                label_ids = tuple(int(name.removeprefix("label_")) for name in checkpoint_names)
-            except ValueError as error:
-                raise ValueError("native OCT label IDs are missing from run metadata") from error
+            if self.metadata.get("semantic_mask_cache"):
+                # Runs trained against a semantic mask cache (hybrid_specialists_*,
+                # hierarchy_redesign_*) use semantic class names ("vessels",
+                # "ilm", ...), not native "label_N" IDs -- the recorded cache
+                # path is remote-absolute, so re-derive the local equivalent
+                # from raw_root's sibling data/processed instead of using it.
+                semantic_mask_cache = (
+                    Path(raw_root).resolve().parent / "processed"
+                    / "semantic_masks_v1" / "oct_masks.npz"
+                )
+                if not semantic_mask_cache.is_file():
+                    raise FileNotFoundError(
+                        "run metadata references a semantic mask cache but none was "
+                        f"found locally at {semantic_mask_cache}; build it with "
+                        "build_and_stream_semantic_mask_cache.sh"
+                    )
+            else:
+                try:
+                    label_ids = tuple(int(name.removeprefix("label_")) for name in checkpoint_names)
+                except ValueError as error:
+                    raise ValueError("native OCT label IDs are missing from run metadata") from error
         self._dataset = InMemoryNativeOCTProjectionDataset(
-            raw_root, label_ids=label_ids, case_ids=wanted, progress=progress,
+            raw_root, label_ids=label_ids, semantic_mask_cache=semantic_mask_cache,
+            case_ids=wanted, progress=progress,
             projection_specs=oct_projection_preset(
                 self.metadata.get("projection_preset", "std_mean_p10")
             ),
         )
         if tuple(self._dataset.class_names) != checkpoint_names:
-            raise ValueError(
-                f"checkpoint/data classes differ: {checkpoint_names} != "
-                f"{self._dataset.class_names}"
-            )
+            # A task-specific checkpoint (e.g. vessel_ilm, tools_no_ilm) only
+            # ever sees a subset of the full cache's classes -- subset down
+            # to exactly what the checkpoint was trained on, same as
+            # TargetSubsetDataset does at training time.
+            if semantic_mask_cache is not None and set(checkpoint_names) <= set(self._dataset.class_names):
+                self._dataset = TargetSubsetDataset(self._dataset, checkpoint_names)
+            else:
+                raise ValueError(
+                    f"checkpoint/data classes differ: {checkpoint_names} != "
+                    f"{self._dataset.class_names}"
+                )
         resolved = (
             "cuda" if device == "auto" and torch.cuda.is_available()
             else "cpu" if device == "auto" else device
@@ -217,6 +317,7 @@ class OCTTrainingRunAnalyzer:
             "high_resolution_tool_extent": FundusHighResolutionToolExtentConvNeXtUNet,
             "fsg_net": FSGNet,
             "nnunet_v2": FundusNNUNetV2,
+            "nnunet_v2_tool_extent": FundusNNUNetV2ToolExtent,
         }.get(self.metadata.get("enface_model_variant", "standard"))
         if model_class is None:
             raise ValueError(
@@ -224,7 +325,9 @@ class OCTTrainingRunAnalyzer:
                 f"{self.metadata.get('enface_model_variant')}"
             )
         arguments = {"pretrained": False}
-        if self.metadata.get("enface_model_variant") == "high_resolution_tool_extent":
+        if self.metadata.get("enface_model_variant") in (
+            "high_resolution_tool_extent", "nnunet_v2_tool_extent",
+        ):
             arguments["tool_indices"] = tuple(
                 index for index, name in enumerate(checkpoint_names)
                 if name in {"forceps", "endoilluminator", "cannula"}
@@ -239,11 +342,16 @@ class OCTTrainingRunAnalyzer:
         results = []
         self._probabilities.clear()
         threshold_mapping = {index: value for index, value in enumerate(thresholds)}
+        # background_softmax's single softmax already resolves tool identity
+        # exclusively per pixel -- the object-consistency postprocessor only
+        # arbitrates overlaps between independent per-class sigmoids.
+        background_softmax = self.metadata.get("loss_profile") == "background_softmax"
         engine = SegmentationInferenceEngine(
             self._model, device=str(self._device), roi_size=None, tta=tta,
             thresholds=threshold_mapping,
-            exclusive_class_indices=exclusive_class_indices,
+            exclusive_class_indices=() if background_softmax else exclusive_class_indices,
             object_discovery_dilation_px=object_discovery_dilation_px,
+            activation="background_reference_softmax" if background_softmax else "sigmoid",
         )
         self._prediction_objects.clear()
         for start in range(0, len(self._dataset), batch_size):
@@ -281,6 +389,30 @@ class OCTTrainingRunAnalyzer:
                 })
         self.case_results = sorted(results, key=lambda row: row["case_id"])
         return self.case_results
+
+    def inspect_masks(
+        self, raw_root: str | Path, *, split: str = "test", scenario: str | None = None,
+        case_count: int = 3, case_ids: Sequence[str] | None = None,
+        random_seed: int = 0, device: str = "auto", tta: str = "none",
+        threshold: float | Mapping[str, float] | None = None,
+        input_mode: str = "all", exclusive_class_indices: tuple[int, ...] = (),
+        object_discovery_dilation_px: int = 8, show: bool = True,
+    ) -> dict:
+        rows = self.evaluate_split(
+            raw_root, split=split, device=device, threshold=threshold,
+            input_mode=input_mode, tta=tta,
+            exclusive_class_indices=exclusive_class_indices,
+            object_discovery_dilation_px=object_discovery_dilation_px,
+            maximum_cases=case_count, case_ids=case_ids,
+            random_seed=random_seed, scenario=scenario,
+        )
+        figure = self.plot_representative_cases()
+        report = {"cases": rows, "masks": figure}
+        if show:
+            from IPython.display import display
+            display(rows)
+            display(figure)
+        return report
 
     @staticmethod
     def _resolve_thresholds(threshold, calibrated, class_names):
@@ -320,15 +452,23 @@ class OCTTrainingRunAnalyzer:
             source = F.interpolate(source, size=(512, 512), mode="bilinear", align_corners=False)[0].numpy()
             target = torch.from_numpy(sample["target"])[None]
             target = F.interpolate(target, size=(512, 512), mode="bilinear", align_corners=False)[0].numpy() >= .5
-            probability = self._probabilities[sample["case_id"]]
+            probability = torch.from_numpy(self._probabilities[sample["case_id"]])[None]
+            probability = F.interpolate(
+                probability, size=(512, 512), mode="bilinear", align_corners=False,
+            )[0].numpy()
             thresholds = np.asarray(list(row["thresholds"].values()))[:, None, None]
             prediction = probability >= thresholds
             truth_color = self._color_mask(target)
             prediction_color = self._color_mask(prediction)
+            # Labelled from the dataset's actual channel names, not a
+            # hardcoded std_mean_p10 assumption -- these must stay correct
+            # regardless of which projection preset is actually configured.
+            projection_names = getattr(self._dataset, "projection_names", None) or (
+                f"channel {index}" for index in range(source.shape[0])
+            )
             panels = [
-                (source[0], "STD projection", "gray"),
-                (source[1], "Mean projection", "gray"),
-                (source[2], "P10 shadow", "gray"),
+                *((source[index], f"{name} projection", "gray")
+                  for index, name in enumerate(projection_names)),
                 (truth_color, "Native OCT labels", None),
                 (prediction_color, "Prediction", None),
                 (probability[0], f"Class 0 probability\nDice={row['primary_class_dice']:.3f}", "magma"),

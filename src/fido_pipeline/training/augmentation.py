@@ -10,7 +10,7 @@ from torch import nn
 from torch.nn import functional as F
 
 
-ProjectionInputMode = Literal["all", "std_repeated", "mean_repeated", "p10_repeated"]
+ProjectionInputMode = Literal["all", "mean_repeated", "std_repeated", "max_repeated"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,7 +24,7 @@ class SharedGeometricAugmentationConfiguration:
     maximum_translation_fraction: float = .05
     vessel_elastic_probability: float = .40
     vessel_elastic_control_shape: tuple[int, int] = (8, 8)
-    vessel_maximum_displacement_px_at_512: float = 20.
+    vessel_maximum_displacement_px_at_512: float = 30.
     vessel_elastic_radius_fraction_range: tuple[float, float] = (.12, .25)
 
 
@@ -32,9 +32,13 @@ SHARED_GEOMETRY = SharedGeometricAugmentationConfiguration()
 
 
 def apply_projection_mode(image: torch.Tensor, mode: ProjectionInputMode) -> torch.Tensor:
+    # Channel order here is tied to the "mean_std_max" projection preset
+    # (see OCT_PROJECTION_PRESETS in datasets.py): channel 0 = mean, 1 = std,
+    # 2 = max. If the configured preset ever changes, these names/indices
+    # need to be revisited together with it.
     if image.ndim != 4 or image.shape[1] != 3:
         raise ValueError("projection input must have shape Bx3xHxW")
-    indices = {"std_repeated": 0, "mean_repeated": 1, "p10_repeated": 2}
+    indices = {"mean_repeated": 0, "std_repeated": 1, "max_repeated": 2}
     if mode == "all":
         return image
     if mode not in indices:
@@ -87,7 +91,7 @@ class OCTSegmentationAugmentation(nn.Module):
     """Joint geometry plus input-only OCT intensity/artifact perturbations."""
 
     MODES: tuple[ProjectionInputMode, ...] = (
-        "all", "std_repeated", "mean_repeated", "p10_repeated",
+        "all", "mean_repeated", "std_repeated", "max_repeated",
     )
 
     def __init__(self, configuration: OCTAugmentationConfiguration | None = None) -> None:

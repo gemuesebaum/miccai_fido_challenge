@@ -22,7 +22,7 @@ def main() -> None:
     parser.add_argument("--device", default="cpu")
     parser.add_argument(
         "--input-mode", default="all",
-        choices=("all", "std_repeated", "mean_repeated", "p10_repeated"),
+        choices=("all", "mean_repeated", "std_repeated", "max_repeated"),
     )
     parser.add_argument("--cpu-threads", type=int)
     args = parser.parse_args()

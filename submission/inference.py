@@ -6,6 +6,7 @@ Keep this module deliberately thin: the challenge imports it, calls
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -14,6 +15,38 @@ SUBMISSION_ROOT = Path(__file__).resolve().parent
 RUNTIME_SOURCE = SUBMISSION_ROOT / "src"
 if RUNTIME_SOURCE.is_dir():
     sys.path.insert(0, str(RUNTIME_SOURCE))
+
+
+def _prepare_writable_torch_hub() -> Path:
+    """Expose packaged, read-only assets through PyTorch's writable cache layout."""
+    packaged = SUBMISSION_ROOT / "torch_hub"
+    torch_home = Path("/tmp/fido_submission_torch")
+    hub = torch_home / "hub"
+    checkpoints = hub / "checkpoints"
+    checkpoints.mkdir(parents=True, exist_ok=True)
+
+    assets = (
+        (
+            packaged / "checkpoints" / "romav2.0.1.pt",
+            checkpoints / "romav2.0.1.pt",
+        ),
+        (
+            packaged / "facebookresearch_dinov3_adc254450203739c8149213a7a69d8d905b4fcfa",
+            hub / "facebookresearch_dinov3_adc254450203739c8149213a7a69d8d905b4fcfa",
+        ),
+    )
+    for source, destination in assets:
+        if not source.exists():
+            raise FileNotFoundError(f"packaged inference asset is missing: {source}")
+        if destination.is_symlink() and destination.resolve() != source.resolve():
+            destination.unlink()
+        if not destination.exists():
+            destination.symlink_to(source, target_is_directory=source.is_dir())
+    os.environ["TORCH_HOME"] = str(torch_home)
+    return torch_home
+
+
+_prepare_writable_torch_hub()
 
 from fido_pipeline.deployment import SubmissionPipelineFactory
 

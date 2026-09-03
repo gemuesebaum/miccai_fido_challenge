@@ -29,6 +29,12 @@ class TrainerConfiguration:
     freeze_encoder_epochs: int = 0
     gradient_clip_norm: float = 1.0
     input_shape: tuple[int, int] = (512, 512)
+    # When False, the batch is fed to the model at whatever resolution it
+    # already is (native full frame) -- no bilinear pre-resize to input_shape.
+    # Downsampling then happens only implicitly, through the model's own
+    # strided/pooling layers, so it can still see the complete object extent
+    # a fixed-canvas resize would otherwise blur away.
+    resize_input: bool = True
     input_channel_names: tuple[str, ...] | None = None
     class_names: tuple[str, ...] = (
         "vessels", "ilm", "forceps", "endoilluminator", "cannula",
@@ -42,6 +48,12 @@ class TrainerConfiguration:
     scheduler_monitor: str = "selection_score"
     minimum_learning_rate: float = 1e-6
     hard_dice_threshold: float = 0.5
+    # "sigmoid" for every independent per-class/multilabel profile. Use
+    # "background_reference_softmax" (matching ExclusiveClassSegmentationLoss)
+    # when background is trained as a genuine competing class rather than an
+    # implicit all-zero label -- see segmentation_inference.py's ``_activate``
+    # for the identical conversion used at deployment/analysis time.
+    probability_activation: str = "sigmoid"
     ema_decay: float = 0.999
     use_ema: bool = True
     calibrate_validation_thresholds: bool = True
@@ -404,7 +416,9 @@ class SegmentationTrainer:
             source = batch["input"].to(self.device, non_blocking=True)
             target = batch["target"].to(self.device, non_blocking=True)
             valid = batch["valid"].to(self.device, non_blocking=True)
-            if training or self.configuration.sliding_window_roi_size is None:
+            if self.configuration.resize_input and (
+                training or self.configuration.sliding_window_roi_size is None
+            ):
                 source, target, valid = self._resize(source, target, valid)
             if training and self.augmentation is not None:
                 source, target, valid = self.augmentation(source, target, valid)
@@ -422,7 +436,7 @@ class SegmentationTrainer:
                         logits["logits"] if isinstance(logits, dict)
                         else logits[0] if isinstance(logits, (tuple, list)) else logits
                     )
-                    prediction = torch.sigmoid(primary_logits) >= self.configuration.hard_dice_threshold
+                    prediction = self._activate(primary_logits) >= self.configuration.hard_dice_threshold
                     truth = target >= 0.5
                     included = valid >= 0.5
                     prediction = prediction & included
@@ -494,6 +508,16 @@ class SegmentationTrainer:
         result["runtime_seconds"] = perf_counter() - started
         return result
 
+    def _activate(self, logits):
+        if self.configuration.probability_activation == "sigmoid":
+            return torch.sigmoid(logits)
+        if self.configuration.probability_activation == "background_reference_softmax":
+            background = torch.zeros_like(logits[:, :1])
+            return torch.softmax(torch.cat([background, logits], dim=1), dim=1)[:, 1:]
+        raise ValueError(
+            f"unknown probability_activation: {self.configuration.probability_activation}"
+        )
+
     def _resize(self, source, target, valid):
         shape = self.configuration.input_shape
         source = functional.interpolate(source, size=shape, mode="bilinear", align_corners=False)
@@ -525,11 +549,11 @@ class SegmentationTrainer:
             source = batch["input"].to(self.device, non_blocking=True)
             target = batch["target"].to(self.device, non_blocking=True)
             valid = batch["valid"].to(self.device, non_blocking=True)
-            if self.configuration.sliding_window_roi_size is None:
+            if self.configuration.resize_input and self.configuration.sliding_window_roi_size is None:
                 source, target, valid = self._resize(source, target, valid)
             if source.shape[1] == 3:
                 source = apply_projection_mode(source, self.validation_projection_modes[0])
-            probability = torch.sigmoid(
+            probability = self._activate(
                 self._predict(self.model, source, training=False)
             ).float()
             truth = target >= .5

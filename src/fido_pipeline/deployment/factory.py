@@ -8,12 +8,16 @@ import numpy as np
 import torch
 
 from fido_pipeline.benchmarking import RecipeRegistry
+from fido_pipeline.mask_registration import (
+    RegistrationEvidenceAnalyzer, RuleBasedMaskRegistrationPipeline,
+    VesselFirstRegistrationPolicy,
+)
 from fido_pipeline.training.models import (
     FundusConvNeXtUNet, FundusHighResolutionConvNeXtUNet,
     FundusHighResolutionToolUnionConvNeXtUNet,
     FundusHighResolutionToolExtentConvNeXtUNet, FSGNet,
     FundusNNUNetV2, FundusNNUNetV2ClassRefine, FundusNNUNetV2VesselRest,
-    OCTEnfaceConvNeXtUNet,
+    FundusNNUNetV2ToolExtent, OCTEnfaceConvNeXtUNet,
 )
 from fido_pipeline.training.datasets import oct_projection_specs_from_names
 
@@ -37,12 +41,14 @@ class SubmissionPipelineFactory:
         "fundus_nnunet_v2": FundusNNUNetV2,
         "fundus_nnunet_v2_vessel_rest": FundusNNUNetV2VesselRest,
         "fundus_nnunet_v2_class_refine": FundusNNUNetV2ClassRefine,
+        "fundus_nnunet_v2_tool_extent": FundusNNUNetV2ToolExtent,
         "oct_legacy_square": OCTEnfaceConvNeXtUNet,
         "oct_high_resolution": FundusHighResolutionConvNeXtUNet,
         "oct_high_resolution_tool_union": FundusHighResolutionToolUnionConvNeXtUNet,
         "oct_high_resolution_tool_extent": FundusHighResolutionToolExtentConvNeXtUNet,
         "oct_fsg_net": FSGNet,
         "oct_nnunet_v2": FundusNNUNetV2,
+        "oct_nnunet_v2_tool_extent": FundusNNUNetV2ToolExtent,
     }
 
     def __init__(self, *, roma_repository: str | Path, device: str = "auto") -> None:
@@ -83,6 +89,22 @@ class SubmissionPipelineFactory:
         registration = RecipeRegistry().build(
             recipe_name, roma_repository=self.roma_repository, device=self.device,
         )
+        adaptive = dict(configuration.get("adaptive_registration", {}))
+        if adaptive.get("enabled", False):
+            registration = RuleBasedMaskRegistrationPipeline(
+                registration,
+                evidence_analyzer=RegistrationEvidenceAnalyzer(
+                    minimum_vessel_pixels=int(adaptive.get("minimum_vessel_pixels", 100)),
+                    minimum_tool_pixels=int(adaptive.get("minimum_tool_pixels", 200)),
+                    tool_discovery_dilation_px=int(
+                        adaptive.get("tool_discovery_dilation_px", 50)
+                    ),
+                ),
+                policy=VesselFirstRegistrationPolicy(),
+                tool_guided_crop_shape=tuple(adaptive.get("tool_guided_crop_shape", (512, 512))),
+                tool_only_crop_shape=tuple(adaptive.get("tool_only_crop_shape", (256, 256))),
+                verbose=bool(adaptive.get("verbose", False)),
+            )
         return FidoRegistrationPipeline(
             fundus_mask_provider=fundus, oct_mask_provider=oct_provider,
             registration_pipeline=registration,
@@ -137,7 +159,7 @@ class SubmissionPipelineFactory:
             except KeyError as error:
                 raise ValueError(f"unknown deployed architecture: {architecture}") from error
             model_arguments = {"pretrained": False}
-            if architecture.endswith("high_resolution_tool_extent"):
+            if architecture.endswith("tool_extent"):
                 model_arguments["tool_indices"] = tuple(
                     index for index, name in enumerate(names)
                     if name in {"forceps", "endoilluminator", "cannula"}

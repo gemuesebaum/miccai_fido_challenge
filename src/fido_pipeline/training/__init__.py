@@ -9,11 +9,11 @@ from .augmentation import (
 from .annotations import RawMicroscopeAnnotation, RawMicroscopeAnnotationReader
 from .datasets import (
     FundusSegmentationDataset, InMemoryNativeFundusDataset,
-    MONAIFundusPatchDataset, TargetSubsetDataset,
+    MONAIFundusPatchDataset, MONAIOCTAugmentedDataset, TargetSubsetDataset,
     InMemoryNativeOCTProjectionDataset,
     InMemoryOCTProjectionDataset, OCTSegmentationDataset,
 )
-from .losses import MultilabelSegmentationLoss
+from .losses import ExclusiveClassSegmentationLoss, MultilabelSegmentationLoss
 from .tool_consistency import ToolObjectConsistencyPostprocessor
 from .segmentation_inference import SegmentationInferenceEngine, SegmentationPrediction
 from .augmentation_analysis import TrainingAugmentationAnalyzer
@@ -23,6 +23,7 @@ from .run_analysis import FundusTrainingRunAnalyzer
 from .run_comparison import FundusTrainingRunComparator
 from .ensemble_evaluation import FundusEnsembleEvaluator
 from .oct_run_analysis import OCTTrainingRunAnalyzer
+from .model_registry_analysis import SegmentationModelRegistryAnalyzer
 from .specialist_pair_analysis import SpecialistTrainingPairAnalyzer
 from .oct_run_comparison import OCTTrainingRunComparator
 from .oct_mask_inspection import (
@@ -54,11 +55,12 @@ from .visualization import OCTTargetVisualizer
 
 __all__ = [
     "FundusSegmentationDataset", "InMemoryNativeFundusDataset",
-    "MONAIFundusPatchDataset", "TargetSubsetDataset",
+    "MONAIFundusPatchDataset", "MONAIOCTAugmentedDataset", "TargetSubsetDataset",
     "FundusAugmentationConfiguration", "FundusSegmentationAugmentation",
     "SharedGeometricAugmentationConfiguration", "SHARED_GEOMETRY",
     "InMemoryNativeOCTProjectionDataset",
     "InMemoryOCTProjectionDataset", "MultilabelSegmentationLoss",
+    "ExclusiveClassSegmentationLoss",
     "ToolObjectConsistencyPostprocessor",
     "SegmentationInferenceEngine", "SegmentationPrediction",
     "TrainingAugmentationAnalyzer",
@@ -70,6 +72,7 @@ __all__ = [
     "FundusTrainingRunComparator", "FundusEnsembleEvaluator",
     "presence_balanced_sampler",
     "OCTTrainingRunAnalyzer", "OCTTrainingRunComparator",
+    "SegmentationModelRegistryAnalyzer",
     "SpecialistTrainingPairAnalyzer",
     "OCTMaskInspectionResult", "OCTMaskInspectionVisualizer", "OCTTestMaskInspector",
     "OCTClassInspection", "OCTClassInspector", "OCTClassVisualizer",

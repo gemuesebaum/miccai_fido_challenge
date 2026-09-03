@@ -61,8 +61,9 @@ def main() -> None:
             | cf_by_name["cannula"]
         )
         cf_visible_vessels = cf_by_name["vessels"] & ~cf_tool_union
+        cf_visible_ilm = cf_by_name["ilm"] & ~cf_tool_union
         cf_masks.append(np.stack((
-            cf_visible_vessels, cf_by_name["ilm"], cf_by_name["forceps"],
+            cf_visible_vessels, cf_visible_ilm, cf_by_name["forceps"],
             cf_by_name["endoilluminator"], cf_by_name["cannula"],
         )))
         cf_ids.append(reference.case_id); cf_scenarios.append(reference.scenario)
@@ -126,6 +127,7 @@ def main() -> None:
             "shape": list(cf_array.shape),
             "class_names": ["vessels", "ilm", "forceps", "endoilluminator", "cannula"],
             "vessel_rule": "vessels AND NOT (forceps OR endoilluminator OR cannula)",
+            "ilm_rule": "ilm AND NOT (forceps OR endoilluminator OR cannula)",
         },
         "oct": {
             "archive": "oct_masks.npz", "cases": len(oct_ids),

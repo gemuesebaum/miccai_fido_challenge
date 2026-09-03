@@ -16,6 +16,7 @@ from .models import (
     FundusHighResolutionToolUnionConvNeXtUNet,
     FundusHighResolutionToolExtentConvNeXtUNet, FSGNet,
     FundusNNUNetV2, FundusNNUNetV2ClassRefine, FundusNNUNetV2VesselRest,
+    FundusNNUNetV2ToolExtent,
 )
 from .segmentation_inference import SegmentationInferenceEngine
 
@@ -28,8 +29,9 @@ class FundusTrainingRunAnalyzer:
         (1.00, .75, .15), (.85, .25, 1.00),
     ], dtype=np.float32)
 
-    def __init__(self, run_directory: str | Path) -> None:
+    def __init__(self, run_directory: str | Path, checkpoint_name: str = "best.pt") -> None:
         self.run_directory = Path(run_directory).resolve()
+        self.checkpoint_name = checkpoint_name
         self.metadata = self._read_json("run.json")
         history_path = self.run_directory / "history.json"
         if history_path.is_file():
@@ -102,16 +104,16 @@ class FundusTrainingRunAnalyzer:
             "final_metrics_table": self.final_metrics(),
             "learning_curves": self.plot_learning_curves(),
             "training_categories": self.plot_category_learning_curves(),
-            "final_test_categories": self.plot_final_metrics(),
         }
+        if self.test is not None and self.test.get("metrics", {}).get("dice_by_class"):
+            report["final_test_categories"] = self.plot_final_metrics()
         if show:
             from IPython.display import display
             display(report["summary"])
             display(report["final_metrics_table"])
-            for key in (
-                "learning_curves", "training_categories", "final_test_categories",
-            ):
-                display(report[key])
+            for key in ("learning_curves", "training_categories", "final_test_categories"):
+                if key in report:
+                    display(report[key])
         return report
 
     def inspect_masks(
@@ -145,9 +147,16 @@ class FundusTrainingRunAnalyzer:
         maximum_cases: int | None = None, case_ids: Sequence[str] | None = None,
         random_seed: int = 0,
     ) -> list[dict]:
-        if split not in {"training", "validation", "test"}:
-            raise ValueError("split must be training, validation, or test")
-        recorded = tuple(self.metadata.get(f"{split}_case_ids", ()))
+        if split not in {"training", "validation", "test", "all"}:
+            raise ValueError("split must be training, validation, test, or all")
+        recorded = (
+            tuple(dict.fromkeys(
+                case_id
+                for name in ("training", "validation", "test")
+                for case_id in self.metadata.get(f"{name}_case_ids", ())
+            ))
+            if split == "all" else tuple(self.metadata.get(f"{split}_case_ids", ()))
+        )
         if not recorded:
             raise ValueError(f"run metadata contains no {split}_case_ids")
         if case_ids is not None:
@@ -163,7 +172,10 @@ class FundusTrainingRunAnalyzer:
         else:
             selected = recorded
         self._dataset = InMemoryNativeFundusDataset(raw_root, case_ids=selected)
-        checkpoint = torch.load(self.run_directory / "best.pt", map_location="cpu", weights_only=False)
+        checkpoint_path = self.run_directory / self.checkpoint_name
+        if not checkpoint_path.is_file():
+            raise FileNotFoundError(f"checkpoint not found: {checkpoint_path}")
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
         self.class_names = tuple(checkpoint["configuration"]["class_names"])
         model = self._build_model(len(self.class_names))
         model.load_state_dict(checkpoint["model"], strict=False)
@@ -174,7 +186,12 @@ class FundusTrainingRunAnalyzer:
                 for index, name in enumerate(self.class_names)
             }
         )
-        tool_indices = tuple(
+        # background_softmax's own single softmax already resolves tool
+        # identity exclusively per pixel -- the object-consistency
+        # postprocessor exists to arbitrate overlaps between *independent*
+        # per-class sigmoids and would be a no-op at best here.
+        background_softmax = self.metadata.get("loss_profile") == "background_softmax"
+        tool_indices = () if background_softmax else tuple(
             self.class_names.index(name) for name in ("forceps", "endoilluminator", "cannula")
             if name in self.class_names
         )
@@ -183,6 +200,7 @@ class FundusTrainingRunAnalyzer:
             window_batch_size=4, tta=tta, thresholds=resolved_thresholds,
             exclusive_class_indices=tool_indices,
             object_discovery_dilation_px=object_discovery_dilation_px,
+            activation="background_reference_softmax" if background_softmax else "sigmoid",
         )
         self._model, self._device = model, engine.device
         wanted = set(selected)
@@ -194,17 +212,25 @@ class FundusTrainingRunAnalyzer:
             sample = self._dataset[index]
             prediction = engine.predict(sample["input"], object_consistency=object_consistency)
             self._predictions[sample["case_id"]] = prediction
-            target = sample["target"] >= .5
+            dataset_names = tuple(self._dataset.class_names)
+            target = np.stack([
+                sample["target"][dataset_names.index(name)]
+                for name in self.class_names
+            ]) >= .5
             intersection = np.logical_and(prediction.mask, target).sum(axis=(1, 2))
             denominator = prediction.mask.sum(axis=(1, 2)) + target.sum(axis=(1, 2))
             dice = np.where(denominator > 0, 2 * intersection / np.maximum(denominator, 1), 1.)
             present = target.sum(axis=(1, 2)) > 0
+            vessel_dice = (
+                float(dice[self.class_names.index("vessels")])
+                if "vessels" in self.class_names else None
+            )
             rows.append({
                 "case_id": sample["case_id"], "index": index,
                 "dice_by_class": dict(zip(self.class_names, dice.tolist(), strict=True)),
                 "mean_dice": float(dice.mean()),
                 "mean_present_dice": float(dice[present].mean()) if present.any() else float(dice.mean()),
-                "vessel_dice": float(dice[self.class_names.index("vessels")]),
+                "vessel_dice": vessel_dice,
                 "tta": tta, "object_consistency": prediction.object_consistency,
             })
         self.case_results = sorted(rows, key=lambda row: row["case_id"])
@@ -227,9 +253,12 @@ class FundusTrainingRunAnalyzer:
             "nnunet_modern": FundusNNUNetV2,
             "nnunet_modern_vessel_rest": FundusNNUNetV2VesselRest,
             "nnunet_modern_class_refine": FundusNNUNetV2ClassRefine,
+            "nnunet_v2_tool_extent": FundusNNUNetV2ToolExtent,
         }.get(self.metadata.get("model_variant", "standard"), FundusConvNeXtUNet)
         arguments = {"pretrained": False}
-        if self.metadata.get("model_variant") == "high_resolution_tool_extent":
+        if self.metadata.get("model_variant") in (
+            "high_resolution_tool_extent", "nnunet_v2_tool_extent",
+        ):
             arguments["tool_indices"] = tuple(
                 index for index, name in enumerate(self.class_names)
                 if name in {"forceps", "endoilluminator", "cannula"}
@@ -288,20 +317,33 @@ class FundusTrainingRunAnalyzer:
         epochs = np.asarray([row["epoch"] for row in self.history])
         figure, axes = plt.subplots(2, 2, figsize=figsize)
         axes[0, 0].plot(epochs, [row["train"]["loss"] for row in self.history], label="train")
-        axes[0, 0].plot(epochs, [row["validation"]["loss"] for row in self.history], label="validation")
-        axes[0, 0].set(title="Loss", xlabel="Epoch", ylabel="Loss"); axes[0, 0].legend()
         axes[0, 1].plot(epochs, [row["train"]["mean_dice"] for row in self.history], label="train")
-        axes[0, 1].plot(epochs, [row["validation"]["mean_dice"] for row in self.history], label="validation")
+        validation_rows = [(row["epoch"], row["validation"]) for row in self.history if "validation" in row]
+        if validation_rows:
+            validation_epochs = [epoch for epoch, _ in validation_rows]
+            axes[0, 0].plot(validation_epochs, [row["loss"] for _, row in validation_rows], label="validation")
+            axes[0, 1].plot(validation_epochs, [row["mean_dice"] for _, row in validation_rows], label="validation")
+            for name in self.class_names:
+                axes[1, 0].plot(
+                    validation_epochs,
+                    [row.get("dice_by_class", {}).get(name, np.nan) for _, row in validation_rows],
+                    label=name,
+                )
+            scores = [row.get("selection_score", np.nan) for _, row in validation_rows]
+            axes[1, 1].plot(validation_epochs, scores)
+            finite = np.flatnonzero(np.isfinite(scores))
+            if len(finite):
+                best = finite[np.argmax(np.asarray(scores)[finite])]
+                axes[1, 1].scatter(validation_epochs[best], scores[best], color="red", label="best")
+                axes[1, 1].legend()
+        else:
+            for axis in axes[1]:
+                axis.text(.5, .5, "Not recorded\n(all-data training)", ha="center", va="center", transform=axis.transAxes)
+        axes[0, 0].set(title="Loss", xlabel="Epoch", ylabel="Loss"); axes[0, 0].legend()
         axes[0, 1].set(title="Mean Dice", xlabel="Epoch", ylabel="Dice", ylim=(0, 1)); axes[0, 1].legend()
-        for name in self.class_names:
-            values = [row["validation"]["dice_by_class"].get(name, np.nan) for row in self.history]
-            axes[1, 0].plot(epochs, values, label=name)
         axes[1, 0].set(title="Validation Dice by class", xlabel="Epoch", ylabel="Dice", ylim=(0, 1))
-        axes[1, 0].legend(fontsize=8, ncol=2)
-        axes[1, 1].plot(epochs, [row["validation"]["selection_score"] for row in self.history])
-        best_epoch = int(np.argmax([row["validation"]["selection_score"] for row in self.history]))
-        axes[1, 1].scatter(epochs[best_epoch], self.history[best_epoch]["validation"]["selection_score"], color="red", label="best")
-        axes[1, 1].set(title="Checkpoint-selection score", xlabel="Epoch", ylabel="Score", ylim=(0, 1)); axes[1, 1].legend()
+        if validation_rows: axes[1, 0].legend(fontsize=8, ncol=2)
+        axes[1, 1].set(title="Checkpoint-selection score", xlabel="Epoch", ylabel="Score", ylim=(0, 1))
         figure.suptitle(self.run_directory.name)
         figure.tight_layout()
         return figure
@@ -321,7 +363,11 @@ class FundusTrainingRunAnalyzer:
                     label=name,
                 )
             axis.set(title=f"{split.title()} soft Dice by class", xlabel="Epoch", ylim=(0, 1))
-            axis.grid(alpha=.2); axis.legend(fontsize=8, ncol=2)
+            if split == "validation" and not any("validation" in row for row in self.history):
+                axis.text(.5, .5, "Not recorded\n(all-data training)", ha="center", va="center", transform=axis.transAxes)
+            else:
+                axis.legend(fontsize=8, ncol=2)
+            axis.grid(alpha=.2)
         axes[0].set_ylabel("Dice")
         figure.tight_layout()
         return figure
@@ -514,7 +560,11 @@ class FundusTrainingRunAnalyzer:
                 probability = stored.probability
                 prediction = stored.mask
             image = np.moveaxis(sample["input"], 0, -1)
-            truth = sample["target"] >= .5
+            dataset_names = tuple(self._dataset.class_names)
+            truth = np.stack([
+                sample["target"][dataset_names.index(name)]
+                for name in self.class_names
+            ]) >= .5
             truth_color = self._color_mask(truth)
             prediction_color = self._color_mask(prediction)
             axes[row_index, 0].imshow(image); axes[row_index, 0].set_title(f"{quality}: {sample['case_id']}\n{score}={result[score]:.3f}")
@@ -522,7 +572,12 @@ class FundusTrainingRunAnalyzer:
             axes[row_index, 2].imshow(prediction_color); axes[row_index, 2].set_title("Prediction")
             axes[row_index, 3].imshow(image)
             axes[row_index, 3].imshow(prediction_color, alpha=.55)
-            axes[row_index, 3].set_title(f"Prediction overlay\nvessel Dice={result['vessel_dice']:.3f}")
+            detail = (
+                f"vessel Dice={result['vessel_dice']:.3f}"
+                if result.get("vessel_dice") is not None
+                else f"mean present Dice={result['mean_present_dice']:.3f}"
+            )
+            axes[row_index, 3].set_title(f"Prediction overlay\n{detail}")
             for axis in axes[row_index]: axis.axis("off")
         figure.tight_layout()
         return figure

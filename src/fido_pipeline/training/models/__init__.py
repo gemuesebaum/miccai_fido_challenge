@@ -8,7 +8,9 @@ from .fsg_net import FSGNet
 from .oct import FixedProjectionBank, OCTHybridConvNeXtUNet, OCTProjectionConvNeXtUNet
 from .nnunet_v2 import (
     FundusNNUNetV2, FundusNNUNetV2ClassRefine, FundusNNUNetV2VesselRest,
+    FundusNNUNetV2ToolExtent,
 )
+from .sam2_unet import FundusSAM2UNet
 
 __all__ = [
     "ConvNeXtUNet", "FixedProjectionBank", "FundusConvNeXtUNet",
@@ -18,5 +20,6 @@ __all__ = [
     "OCTEnfaceConvNeXtUNet",
     "OCTHybridConvNeXtUNet", "OCTProjectionConvNeXtUNet",
     "FundusNNUNetV2", "FundusNNUNetV2ClassRefine",
-    "FundusNNUNetV2VesselRest",
+    "FundusNNUNetV2VesselRest", "FundusNNUNetV2ToolExtent",
+    "FundusSAM2UNet",
 ]

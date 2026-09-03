@@ -12,8 +12,9 @@ import torch
 from torch.utils.data import DataLoader, Subset
 
 from fido_pipeline.training import (
-    InMemoryNativeFundusDataset, InMemoryNativeOCTProjectionDataset,
+    ExclusiveClassSegmentationLoss, InMemoryNativeFundusDataset, InMemoryNativeOCTProjectionDataset,
     InMemoryOCTProjectionDataset, MultilabelSegmentationLoss,
+    MONAIOCTAugmentedDataset,
     OCTAugmentationConfiguration, OCTSegmentationDataset,
     OCTSegmentationAugmentation, SegmentationTrainer,
     TrainerConfiguration, SHARED_GEOMETRY, grouped_scenario_split,
@@ -24,7 +25,7 @@ from fido_pipeline.training import (
 from fido_pipeline.training.models import (
     FundusConvNeXtUNet, FundusHighResolutionConvNeXtUNet,
     FundusHighResolutionToolUnionConvNeXtUNet, FundusNNUNetV2,
-    FundusHighResolutionToolExtentConvNeXtUNet, FSGNet,
+    FundusHighResolutionToolExtentConvNeXtUNet, FundusNNUNetV2ToolExtent, FSGNet,
     OCTEnfaceConvNeXtUNet, OCTHybridConvNeXtUNet, OCTProjectionConvNeXtUNet,
 )
 from fido_pipeline.training.datasets import OCT_PROJECTION_PRESETS, oct_projection_preset
@@ -46,6 +47,7 @@ def main() -> None:
         "--oct-mask-cache", type=Path,
         default=Path("data/processed/semantic_masks_v1/oct_masks.npz"),
     )
+    parser.add_argument("--oct-projection-cache", type=Path)
     parser.add_argument("--labels", type=Path, default=Path("data/fido_data"))
     parser.add_argument("--oct-targets", type=Path, default=Path("data/training/oct_targets"))
     parser.add_argument("--output", type=Path, required=True)
@@ -73,6 +75,7 @@ def main() -> None:
         "--enface-model-variant", choices=(
             "standard", "high_resolution", "high_resolution_tool_union",
             "high_resolution_tool_extent", "fsg_net", "nnunet_v2",
+            "nnunet_v2_tool_extent",
         ),
         default="standard",
     )
@@ -86,17 +89,31 @@ def main() -> None:
     parser.add_argument("--split-mode", choices=("scenario", "hybrid"), default="scenario")
     parser.add_argument("--validation-fraction", type=float, default=.15)
     parser.add_argument(
-        "--loss-profile", choices=("control", "object_union", "tool_extent"),
+        "--loss-profile",
+        choices=("control", "object_union", "tool_extent", "background_softmax"),
         default="control",
+    )
+    parser.add_argument(
+        "--background-weight", type=float, default=1.0,
+        help="Softmax class weight on the background reference class (background_softmax only).",
     )
     parser.add_argument("--photometric-identity-probability", type=float, default=.15)
     parser.add_argument(
-        "--segmentation-task", choices=("all", "tools", "vessels"), default="all",
+        "--augmentation-backend", choices=("cpu", "gpu"), default="cpu",
+        help=(
+            "cpu: MONAI CPU-worker transforms, consistent with the fundus "
+            "pipeline (default). gpu: the older OCTSegmentationAugmentation "
+            "batched GPU module, kept as a fallback reference."
+        ),
+    )
+    parser.add_argument(
+        "--segmentation-task",
+        choices=("all", "tools", "vessels", "tools_no_ilm", "vessel_ilm"), default="all",
         help="Train all channels or a task-specific OCT model.",
     )
     parser.add_argument(
         "--projection-preset", choices=tuple(OCT_PROJECTION_PRESETS),
-        default="std_mean_p10",
+        default="mean_std_max",
     )
     args = parser.parse_args()
     random.seed(args.seed)
@@ -120,7 +137,8 @@ def main() -> None:
         dataset = (
             InMemoryNativeOCTProjectionDataset(
                 args.raw, projection_specs=oct_projection_preset(args.projection_preset),
-                semantic_mask_cache=args.oct_mask_cache, progress=progress,
+                semantic_mask_cache=args.oct_mask_cache,
+                projection_cache=args.oct_projection_cache, progress=progress,
             )
             if args.model == "oct_native_enface"
             else InMemoryOCTProjectionDataset(args.raw, args.oct_targets, progress=progress)
@@ -132,6 +150,12 @@ def main() -> None:
             "all": tuple(class_names),
             "tools": tuple(name for name in class_names if name != "vessels"),
             "vessels": ("vessels",),
+            # Occlusion-aware regrouping (see prepare_semantic_mask_cache.py):
+            # ilm (fovea marker) is not visually confusable with vessels, so it
+            # moves in with the plain-BCE registration-landmark model instead
+            # of the tool-identity model.
+            "tools_no_ilm": tuple(name for name in class_names if name not in ("vessels", "ilm")),
+            "vessel_ilm": tuple(name for name in ("vessels", "ilm") if name in class_names),
         }[args.segmentation_task]
         if args.segmentation_task != "all":
             dataset = TargetSubsetDataset(dataset, task_classes)
@@ -143,13 +167,20 @@ def main() -> None:
             "high_resolution_tool_extent": FundusHighResolutionToolExtentConvNeXtUNet,
             "fsg_net": FSGNet,
             "nnunet_v2": FundusNNUNetV2,
+            "nnunet_v2_tool_extent": FundusNNUNetV2ToolExtent,
         }[args.enface_model_variant]
         model_arguments = dict(pretrained=not args.no_pretrained)
         if args.enface_model_variant in (
             "high_resolution_tool_union", "high_resolution_tool_extent",
+            "nnunet_v2_tool_extent",
         ):
-            if args.segmentation_task != "tools":
-                parser.error(f"{args.enface_model_variant} is only valid for the tools task")
+            if args.segmentation_task not in ("tools", "tools_no_ilm"):
+                parser.error(f"{args.enface_model_variant} is only valid for the tools/tools_no_ilm task")
+            if args.loss_profile == "background_softmax":
+                parser.error(
+                    "background_softmax expects a plain per-pixel logit tensor "
+                    f"and is incompatible with {args.enface_model_variant}'s structured dict output"
+                )
             model_arguments["tool_indices"] = tuple(
                 class_names.index(name)
                 for name in ("forceps", "endoilluminator", "cannula")
@@ -181,6 +212,7 @@ def main() -> None:
             dataset.case_ids, validation_scenarios=args.validation_scenarios
         )
         test_indices = []
+    oct_enface = args.model in ("oct_enface", "oct_native_enface")
     loader_settings = dict(
         batch_size=args.batch_size, num_workers=args.workers, pin_memory=True,
         persistent_workers=args.workers > 0,
@@ -188,8 +220,17 @@ def main() -> None:
     sampler = None if args.uniform_sampling else presence_balanced_sampler(
         dataset, train_indices, maximum_weight=args.maximum_sampling_weight,
     )
+    training_dataset = (
+        MONAIOCTAugmentedDataset(
+            dataset, train_indices, output_shape=tuple(args.augmentation_shape),
+            augment=not args.no_augmentation,
+            photometric_identity_probability=args.photometric_identity_probability,
+        )
+        if oct_enface and args.augmentation_backend == "cpu"
+        else Subset(dataset, train_indices)
+    )
     train_loader = DataLoader(
-        Subset(dataset, train_indices), sampler=sampler,
+        training_dataset, sampler=sampler,
         shuffle=sampler is None, **loader_settings,
     )
     valid_loader = (
@@ -207,7 +248,13 @@ def main() -> None:
     vessel_name = "label_3" if native and "label_3" in class_names else "vessels"
     has_vessels = vessel_name in class_names
     vessel_index = class_names.index(vessel_name) if has_vessels else 0
-    class_weights = tuple(1.0 for _ in class_names) if native else (3, .25, 1, .5, .5)
+    canonical_oct_weights = {
+        "vessels": 3.0, "ilm": .25, "forceps": 1.0, "endoilluminator": .5, "cannula": .5,
+    }
+    class_weights = (
+        tuple(1.0 for _ in class_names) if native
+        else tuple(canonical_oct_weights[name] for name in class_names)
+    )
     deep_supervision_weights = {
         "standard": (1., .5, .25),
         "high_resolution": (1., .5, .25, .125, .0625),
@@ -215,13 +262,18 @@ def main() -> None:
         "high_resolution_tool_extent": (1., .5, .25, .125, .0625),
         "fsg_net": (1., .5, .25),
         "nnunet_v2": (8 / 15, 4 / 15, 2 / 15, 1 / 15, 0.),
+        "nnunet_v2_tool_extent": (8 / 15, 4 / 15, 2 / 15, 1 / 15, 0.),
     }[args.enface_model_variant] if args.model in ("oct_enface", "oct_native_enface") else (1., .25, 0.)
     tool_indices = tuple(
         class_names.index(name)
         for name in ("forceps", "endoilluminator", "cannula")
         if name in class_names
     )
-    loss = MultilabelSegmentationLoss(
+    loss = ExclusiveClassSegmentationLoss(
+        class_weights=class_weights,
+        background_weight=args.background_weight,
+        deep_supervision_weights=deep_supervision_weights,
+    ) if args.loss_profile == "background_softmax" else MultilabelSegmentationLoss(
         class_weights=class_weights, vessel_index=vessel_index, topk_fraction=.15,
         vessel_cldice_weight=(
             max(args.vessel_cldice_weight, .2)
@@ -242,8 +294,8 @@ def main() -> None:
         structured_tool_extent_weight=.4 if args.loss_profile == "tool_extent" else 0.,
         structured_tool_boundary_weight=.2 if args.loss_profile == "tool_extent" else 0.,
         structured_tool_identity_weight=.2 if args.loss_profile == "tool_extent" else 0.,
+        structured_tool_identity_dice_weight=.2 if args.loss_profile == "tool_extent" else 0.,
     )
-    oct_enface = args.model in ("oct_enface", "oct_native_enface")
     trainer = SegmentationTrainer(
         model, loss,
         TrainerConfiguration(
@@ -262,6 +314,10 @@ def main() -> None:
             optimizer=args.optimizer, scheduler=args.scheduler,
             warmup_epochs=args.warmup_epochs, weight_decay=args.weight_decay,
             use_ema=not args.no_ema,
+            probability_activation=(
+                "background_reference_softmax" if args.loss_profile == "background_softmax"
+                else "sigmoid"
+            ),
             scheduler_monitor="validation_loss",
             class_names=class_names,
             vessel_class_name=vessel_name if has_vessels else None,
@@ -271,11 +327,14 @@ def main() -> None:
             ),
         ),
         args.output,
+        # CPU backend augments inside training_dataset above (MONAIOCTAugmentedDataset);
+        # the trainer gets no GPU augmentation module in that case. GPU backend
+        # is kept exactly as it was, restricted to segmentation_task=="vessels"
+        # only, since that pipeline warps the whole image with no per-sample
+        # ilm/tool content check.
         augmentation=(
             OCTSegmentationAugmentation(OCTAugmentationConfiguration(
                 output_shape=tuple(args.augmentation_shape),
-                # Nonlinear geometry is valid for vessel-only learning, but
-                # prohibited when rigid tools or the ILM are targets.
                 elastic_probability=(
                     SHARED_GEOMETRY.vessel_elastic_probability
                     if args.segmentation_task == "vessels" else 0.
@@ -286,10 +345,11 @@ def main() -> None:
                 ),
                 photometric_identity_probability=args.photometric_identity_probability,
             ))
-            if oct_enface and not args.no_augmentation else None
+            if oct_enface and args.augmentation_backend == "gpu" and not args.no_augmentation
+            else None
         ),
         validation_projection_modes=(
-            ("all", "std_repeated", "mean_repeated", "p10_repeated")
+            ("all", "mean_repeated", "std_repeated", "max_repeated")
             if oct_enface else ("all",)
         ),
         run_metadata={
@@ -302,6 +362,7 @@ def main() -> None:
             "validation_fraction": args.validation_fraction,
             "loss_profile": args.loss_profile,
             "enface_model_variant": args.enface_model_variant if oct_enface else None,
+            "augmentation_backend": args.augmentation_backend if oct_enface else None,
             "upstream_model": ({
                 "repository": FSGNet.upstream_repository,
                 "commit": FSGNet.upstream_commit,
@@ -309,6 +370,9 @@ def main() -> None:
             } if oct_enface and args.enface_model_variant == "fsg_net" else None),
             "augmentation_shape": list(args.augmentation_shape) if oct_enface else None,
             "deep_supervision_weights": list(deep_supervision_weights),
+            "background_weight": (
+                args.background_weight if args.loss_profile == "background_softmax" else None
+            ),
             "projection_preset": args.projection_preset if oct_enface else None,
             "vessel_cldice_weight": args.vessel_cldice_weight,
             "raw_root": str(args.raw.resolve()),

@@ -140,6 +140,15 @@ class SemanticMaskProvider(MaskProvider):
             probability = self.postprocessor(probability)
         thresholds = self._thresholds()
         mask = probability >= thresholds[:, None, None]
+        if self.postprocessor is not None:
+            # The postprocessor already committed each unionized pixel to one
+            # tool identity (zeroing every other channel there). Re-thresholding
+            # a resolved pixel against that class's own calibrated bar punches
+            # holes in an otherwise-correct object whenever the bar sits above
+            # the postprocessor's 0.5 discovery threshold (e.g. endoilluminator
+            # at 0.675). A resolved pixel counts regardless of that bar.
+            tool_indices = np.asarray(self.postprocessor.tool_indices)
+            mask[tool_indices] |= probability[tool_indices] > 0
         transform = self._resolve_source_to_mask(source, probability.shape[-2:])
         return MaskPrediction(
             probability=probability, mask=mask,

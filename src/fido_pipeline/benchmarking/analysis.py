@@ -75,6 +75,179 @@ class BenchmarkRunAnalyzer:
     def summaries(self) -> list[dict]:
         return [self.summary(recipe) for recipe in self.recipes]
 
+    def challenge_summary(
+        self, recipe: str | None = None, *, thresholds: Iterable[int] = (5, 10, 15, 20),
+    ) -> dict:
+        """Metrics in challenge units, counting exceptions as infinite error."""
+        rows = self._rows(recipe)
+        errors = self._all_errors(rows)
+        finite = errors[np.isfinite(errors)]
+        result = {
+            "recipe": recipe or (self.recipes[0] if len(self.recipes) == 1 else "all"),
+            "case_count": len(rows),
+            "fido_auc_0_20": float(np.mean([
+                np.mean(errors <= threshold) for threshold in range(21)
+            ])),
+            "mean_error_px_finite_only": float(finite.mean()) if len(finite) else None,
+            "median_error_px_finite_only": float(np.median(finite)) if len(finite) else None,
+            "p90_error_px_finite_only": float(np.percentile(finite, 90)) if len(finite) else None,
+            "pipeline_failure_count": sum(not bool(row.get("pipeline_success", row.get("success"))) for row in rows),
+            "pipeline_failure_rate": float(np.mean([
+                not bool(row.get("pipeline_success", row.get("success"))) for row in rows
+            ])),
+            "challenge_failure_count_over_20px": int(np.sum(errors > 20)),
+            "challenge_failure_rate_over_20px": float(np.mean(errors > 20)),
+        }
+        for threshold in thresholds:
+            count = int(np.sum(errors <= threshold))
+            result[f"within_{int(threshold)}px_count"] = count
+            result[f"within_{int(threshold)}px_rate"] = count / len(errors)
+        return result
+
+    def analyze(
+        self, recipe: str | None = None, *, worst_case_count: int = 20,
+        show: bool = True,
+    ) -> dict:
+        """Produce the standard complete analysis for one benchmark output."""
+        resolved = self._resolve_recipe(recipe)
+        report = {
+            "summary": self.challenge_summary(resolved),
+            "threshold_table": self.threshold_table(resolved),
+            "scenario_table": self.group_table(resolved, "scenario"),
+            "branch_table": self.group_table(resolved, "adaptive_branch"),
+            "failure_table": self.failure_table(resolved),
+            "worst_cases": self.worst_cases(recipe=resolved, count=worst_case_count),
+            "auc_curve": self.plot_auc_curve(resolved),
+            "error_distribution": self.plot_error_distribution(resolved),
+            "group_performance": self.plot_group_performance(resolved),
+            "runtime_and_failures": self.plot_runtime_and_failures(resolved),
+        }
+        if show:
+            from IPython.display import display
+            for key in ("summary", "threshold_table", "scenario_table", "branch_table", "failure_table"):
+                display(report[key])
+            for key in ("auc_curve", "error_distribution", "group_performance", "runtime_and_failures"):
+                display(report[key])
+            display({"worst_cases": report["worst_cases"]})
+        return report
+
+    def threshold_table(
+        self, recipe: str | None = None, *, maximum_px: int = 20,
+    ) -> list[dict]:
+        rows = self._rows(recipe)
+        errors = self._all_errors(rows)
+        return [{
+            "threshold_px": threshold,
+            "passing_count": int(np.sum(errors <= threshold)),
+            "failing_count": int(np.sum(errors > threshold)),
+            "passing_rate": float(np.mean(errors <= threshold)),
+        } for threshold in range(maximum_px + 1)]
+
+    def group_table(self, recipe: str | None, group: str) -> list[dict]:
+        rows = self._rows(recipe)
+        groups: dict[str, list[dict]] = {}
+        for row in rows:
+            if group == "adaptive_branch":
+                value = _nested(row, "adaptive_trace", "branch", default="unrecorded")
+            else:
+                value = row.get(group, "unrecorded")
+            groups.setdefault(str(value or "unrecorded"), []).append(row)
+        output = []
+        for name, members in sorted(groups.items()):
+            errors = self._all_errors(members)
+            finite = errors[np.isfinite(errors)]
+            output.append({
+                group: name, "cases": len(members),
+                "auc_0_20": float(np.mean([np.mean(errors <= t) for t in range(21)])),
+                "within_10px_rate": float(np.mean(errors <= 10)),
+                "within_20px_rate": float(np.mean(errors <= 20)),
+                "over_20px_count": int(np.sum(errors > 20)),
+                "median_error_px_finite_only": float(np.median(finite)) if len(finite) else None,
+            })
+        return output
+
+    def failure_table(self, recipe: str | None = None) -> list[dict]:
+        output = []
+        for row in self._rows(recipe):
+            error = float(_nested(row, "final_evaluation", "mean_corner_error_px", default=np.inf))
+            if error <= 20:
+                continue
+            output.append({
+                "case_id": row.get("case_id"), "scenario": row.get("scenario"),
+                "error_px": error, "failure_type": row.get("failure_type"),
+                "pipeline_success": bool(row.get("pipeline_success", row.get("success"))),
+                "adaptive_branch": _nested(row, "adaptive_trace", "branch"),
+                "registration_method": row.get("registration_method", row.get("method")),
+                "exception_type": _nested(row, "exception", "type"),
+                "exception_message": _nested(row, "exception", "message"),
+            })
+        return sorted(output, key=lambda row: row["error_px"], reverse=True)
+
+    def plot_auc_curve(self, recipe: str | None = None, *, figsize=(10, 6)):
+        table = self.threshold_table(recipe)
+        thresholds = [row["threshold_px"] for row in table]
+        rates = [row["passing_rate"] for row in table]
+        auc = float(np.mean(rates))
+        figure, axis = plt.subplots(figsize=figsize)
+        axis.step(thresholds, rates, where="post", linewidth=2, label=f"FIDO AUC={auc:.4f}")
+        axis.fill_between(thresholds, rates, step="post", alpha=.2)
+        axis.scatter((10, 20), (rates[10], rates[20]), zorder=3)
+        axis.set(
+            title="FIDO success curve (0–20 px)", xlabel="Mean corner-error threshold [px]",
+            ylabel="Fraction of cases passing", xlim=(0, 20), ylim=(0, 1),
+        )
+        axis.set_xticks(range(0, 21, 2)); axis.grid(alpha=.25); axis.legend()
+        figure.tight_layout(); return figure
+
+    def plot_error_distribution(self, recipe: str | None = None, *, figsize=(14, 5)):
+        errors = self._all_errors(self._rows(recipe))
+        finite = errors[np.isfinite(errors)]
+        figure, axes = plt.subplots(1, 2, figsize=figsize)
+        if len(finite):
+            upper = max(20., float(np.percentile(finite, 95)))
+            axes[0].hist(np.clip(finite, 0, upper), bins=20, edgecolor="white")
+            ordered = np.sort(finite)
+            axes[1].step(ordered, np.arange(1, len(ordered) + 1) / len(errors), where="post")
+        for axis in axes:
+            axis.axvline(10, color="orange", linestyle="--", label="10 px")
+            axis.axvline(20, color="red", linestyle="--", label="20 px")
+            axis.grid(alpha=.2); axis.legend()
+        axes[0].set(title="Finite error histogram (95th percentile clipped)", xlabel="Mean corner error [px]", ylabel="Cases")
+        axes[1].set(title="Empirical cumulative success", xlabel="Mean corner error [px]", ylabel="Fraction of all cases", ylim=(0, 1))
+        figure.tight_layout(); return figure
+
+    def plot_group_performance(self, recipe: str | None = None, *, figsize=(15, 6)):
+        table = self.group_table(recipe, "scenario")
+        names = [row["scenario"] for row in table]
+        x = np.arange(len(names)); width = .27
+        figure, axis = plt.subplots(figsize=figsize)
+        axis.bar(x - width, [row["auc_0_20"] for row in table], width, label="AUC 0–20")
+        axis.bar(x, [row["within_10px_rate"] for row in table], width, label="≤10 px")
+        axis.bar(x + width, [row["within_20px_rate"] for row in table], width, label="≤20 px")
+        axis.set(title="Performance by scenario", ylabel="Rate", ylim=(0, 1), xticks=x, xticklabels=names)
+        axis.tick_params(axis="x", rotation=35); axis.grid(axis="y", alpha=.2); axis.legend()
+        figure.tight_layout(); return figure
+
+    def plot_runtime_and_failures(self, recipe: str | None = None, *, figsize=(14, 5)):
+        rows = self._rows(recipe)
+        runtimes = np.asarray([
+            float(row.get("case_wall_runtime_ms")) / 1000
+            for row in rows if row.get("case_wall_runtime_ms") is not None
+        ])
+        kinds: dict[str, int] = {}
+        for row in rows:
+            error = float(_nested(row, "final_evaluation", "mean_corner_error_px", default=np.inf))
+            kind = "≤20 px" if error <= 20 else str(row.get("failure_type") or ">20 px")
+            kinds[kind] = kinds.get(kind, 0) + 1
+        figure, axes = plt.subplots(1, 2, figsize=figsize)
+        axes[0].hist(runtimes, bins=min(20, max(1, len(runtimes))), edgecolor="white")
+        axes[0].set(title="Case runtime", xlabel="Seconds", ylabel="Cases")
+        axes[1].bar(tuple(kinds), tuple(kinds.values()))
+        axes[1].set(title="Outcome and failure types", ylabel="Cases")
+        axes[1].tick_params(axis="x", rotation=30)
+        for axis in axes: axis.grid(axis="y", alpha=.2)
+        figure.tight_layout(); return figure
+
     def worst_cases(self, *, recipe: str | None = None, count: int = 20) -> list[dict]:
         rows = self._rows(recipe)
         ranked = sorted(
@@ -171,6 +344,21 @@ class BenchmarkRunAnalyzer:
         if not rows:
             raise KeyError(f"no records for recipe {recipe!r}")
         return rows
+
+    def _resolve_recipe(self, recipe):
+        if recipe is not None:
+            self._rows(recipe)
+            return recipe
+        if len(self.recipes) != 1:
+            raise ValueError(f"benchmark contains multiple recipes; choose one of {self.recipes}")
+        return self.recipes[0]
+
+    @staticmethod
+    def _all_errors(rows):
+        return np.asarray([
+            float(_nested(row, "final_evaluation", "mean_corner_error_px", default=np.inf))
+            for row in rows
+        ], dtype=float)
 
     @staticmethod
     def _finite(rows, *keys):

@@ -49,6 +49,7 @@ class MultilabelSegmentationLoss(nn.Module):
         structured_tool_extent_weight: float = 0.0,
         structured_tool_boundary_weight: float = 0.0,
         structured_tool_identity_weight: float = 0.0,
+        structured_tool_identity_dice_weight: float = 0.0,
     ) -> None:
         super().__init__()
         self.register_buffer("class_weights", torch.tensor(class_weights, dtype=torch.float32))
@@ -82,6 +83,7 @@ class MultilabelSegmentationLoss(nn.Module):
         self.structured_tool_extent_weight = float(structured_tool_extent_weight)
         self.structured_tool_boundary_weight = float(structured_tool_boundary_weight)
         self.structured_tool_identity_weight = float(structured_tool_identity_weight)
+        self.structured_tool_identity_dice_weight = float(structured_tool_identity_dice_weight)
 
     def forward(self, logits, target, valid=None):
         if isinstance(logits, dict):
@@ -157,17 +159,34 @@ class MultilabelSegmentationLoss(nn.Module):
             functional.cross_entropy(identity_logits, identity_target, reduction="none")[foreground].mean()
             if foreground.any() else primary.new_tensor(0.)
         )
+        # Categorical CE alone under-weights small/thin tool classes on a
+        # per-pixel basis. A softmax multi-class Dice term adds a
+        # complementary region-overlap gradient, restricted to the same
+        # foreground pixels CE is supervised on.
+        identity_dice_loss = primary.new_tensor(0.)
+        if self.structured_tool_identity_dice_weight and foreground.any():
+            identity_probability = torch.softmax(identity_logits, dim=1)
+            foreground_mask = foreground.unsqueeze(1).float()
+            masked_probability = identity_probability * foreground_mask
+            masked_truth = tool_truth * foreground_mask
+            dimensions = (0, 2, 3)
+            intersection = (masked_probability * masked_truth).sum(dim=dimensions)
+            denominator = masked_probability.sum(dim=dimensions) + masked_truth.sum(dim=dimensions)
+            identity_dice_per_class = (2 * intersection + 1) / (denominator + 1)
+            identity_dice_loss = (1 - identity_dice_per_class).mean()
         total = (
             base_loss
             + self.structured_tool_extent_weight * extent_loss
             + self.structured_tool_boundary_weight * boundary_loss
             + self.structured_tool_identity_weight * identity_loss
+            + self.structured_tool_identity_dice_weight * identity_dice_loss
         )
         metrics.update({
             "loss": total.detach(),
             "structured_tool_extent_loss": extent_loss.detach(),
             "structured_tool_boundary_loss": boundary_loss.detach(),
             "structured_tool_identity_loss": identity_loss.detach(),
+            "structured_tool_identity_dice_loss": identity_dice_loss.detach(),
         })
         return total, metrics
 
@@ -334,3 +353,105 @@ class MultilabelSegmentationLoss(nn.Module):
         dilated = functional.max_pool2d(mask, 3, stride=1, padding=1)
         eroded = -functional.max_pool2d(-mask, 3, stride=1, padding=1)
         return (dilated - eroded).clamp(0, 1)
+
+
+class ExclusiveClassSegmentationLoss(nn.Module):
+    """Background competes in the same softmax as every foreground class.
+
+    ``MultilabelSegmentationLoss`` (all profiles, including ``tool_extent``)
+    only ever penalizes a false-positive tool pixel through an independent
+    per-class/per-extent sigmoid BCE -- a small-gradient minority-class signal
+    that the identity softmax (restricted to already-foreground pixels) never
+    reinforces. This loss instead runs one categorical softmax over
+    background + every foreground class, so predicting a tool where the
+    truth is background costs exactly what predicting background over a true
+    tool costs, everywhere in the image.
+
+    The background channel is a fixed zero-logit reference rather than a
+    learned model output: softmax is shift-invariant, so appending a
+    constant-zero channel loses no expressiveness (any real background
+    probability is reachable via the other logits alone) while leaving the
+    model's output channel count -- and therefore every downstream consumer
+    keyed on ``class_names`` -- unchanged.
+    """
+
+    def __init__(
+        self,
+        *,
+        class_weights: tuple[float, ...] | list[float],
+        background_weight: float = 1.0,
+        ce_weight: float = 1.0,
+        dice_weight: float = 1.0,
+        deep_supervision_weights: tuple[float, ...] = (1.0, 0.25, 0.0),
+    ) -> None:
+        super().__init__()
+        weights = torch.tensor((float(background_weight), *class_weights), dtype=torch.float32)
+        self.register_buffer("class_weights", weights)
+        self.ce_weight = float(ce_weight)
+        self.dice_weight = float(dice_weight)
+        if not deep_supervision_weights or min(deep_supervision_weights) < 0:
+            raise ValueError("deep supervision weights must be non-negative")
+        self.deep_supervision_weights = tuple(map(float, deep_supervision_weights))
+
+    def forward(self, logits, target, valid=None):
+        if isinstance(logits, dict):
+            raise ValueError("ExclusiveClassSegmentationLoss expects a plain tensor model output")
+        if isinstance(logits, (tuple, list)):
+            if len(logits) > len(self.deep_supervision_weights):
+                raise ValueError("not enough deep-supervision weights for model outputs")
+            outputs = [
+                (float(weight), self._single(output, target, valid))
+                for output, weight in zip(logits, self.deep_supervision_weights, strict=False)
+                if weight > 0
+            ]
+            if not outputs:
+                raise ValueError("at least one deep-supervision output needs positive weight")
+            total = sum(weight * item[0] for weight, item in outputs)
+            metrics = dict(outputs[0][1][1])
+            metrics["loss"] = total.detach()
+            metrics["deep_supervision_loss"] = total.detach()
+            metrics["primary_loss"] = outputs[0][1][0].detach()
+            return total, metrics
+        return self._single(logits, target, valid)
+
+    def _single(self, logits, target, valid=None):
+        if logits.shape != target.shape:
+            raise ValueError(f"logits and target differ: {logits.shape} != {target.shape}")
+        background_logits = torch.zeros_like(logits[:, :1])
+        augmented_logits = torch.cat([background_logits, logits], dim=1)
+        background_truth = (1 - target.amax(dim=1, keepdim=True)).clamp(0, 1)
+        augmented_target = torch.cat([background_truth, target], dim=1)
+        target_index = augmented_target.argmax(dim=1)
+        # A pixel is only a valid classification example if every class
+        # channel agrees it's labelled there -- matches the convention used
+        # for the tool_extent union validity mask above.
+        pixel_valid = torch.ones_like(target[:, 0]) if valid is None else valid.amin(dim=1)
+        weights = self.class_weights.to(logits)
+        ce_pixels = functional.cross_entropy(
+            augmented_logits, target_index, weight=weights, reduction="none",
+        )
+        valid_count = pixel_valid.sum().clamp_min(1)
+        ce = (ce_pixels * pixel_valid).sum() / valid_count
+
+        probability = torch.softmax(augmented_logits, dim=1)
+        mask = pixel_valid.unsqueeze(1)
+        masked_probability = probability * mask
+        masked_truth = augmented_target * mask
+        dimensions = (0, 2, 3)
+        intersection = (masked_probability * masked_truth).sum(dim=dimensions)
+        denominator = masked_probability.sum(dim=dimensions) + masked_truth.sum(dim=dimensions)
+        dice_per_class = (2 * intersection + 1) / (denominator + 1)
+        dice_loss = ((1 - dice_per_class) * weights).sum() / weights.sum()
+
+        total = self.ce_weight * ce + self.dice_weight * dice_loss
+        return total, {
+            "loss": total.detach(),
+            "ce": ce.detach(),
+            "dice_loss": dice_loss.detach(),
+            # Trainer aggregation expects one Dice value per configured
+            # foreground class -- the background slot at index 0 is reported
+            # separately since it isn't one of ``configuration.class_names``.
+            "dice_per_class": dice_per_class[1:].detach(),
+            "background_dice": dice_per_class[0].detach(),
+            "cldice_loss": logits.new_tensor(0.0),
+        }

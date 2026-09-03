@@ -12,7 +12,7 @@ import torch
 from torch.utils.data import DataLoader, Subset
 
 from fido_pipeline.training import (
-    InMemoryNativeFundusDataset, MONAIFundusPatchDataset,
+    ExclusiveClassSegmentationLoss, InMemoryNativeFundusDataset, MONAIFundusPatchDataset,
     MultilabelSegmentationLoss, SegmentationTrainer, TrainerConfiguration,
     TargetSubsetDataset, grouped_scenario_train_validation_test_split,
     hybrid_scenario_train_validation_test_split,
@@ -23,7 +23,8 @@ from fido_pipeline.training.models import (
     FundusHighResolutionToolUnionConvNeXtUNet,
     FundusHighResolutionToolExtentConvNeXtUNet, FSGNet,
     FundusNNUNetV2, FundusNNUNetV2ClassRefine,
-    FundusNNUNetV2VesselRest,
+    FundusNNUNetV2VesselRest, FundusNNUNetV2ToolExtent,
+    FundusSAM2UNet,
 )
 
 
@@ -45,6 +46,7 @@ def main() -> None:
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-pretrained", action="store_true")
+    parser.add_argument("--sam2-checkpoint", type=Path)
     parser.add_argument("--no-augmentation", action="store_true")
     parser.add_argument("--encoder-learning-rate", type=float, default=1e-4)
     parser.add_argument("--head-learning-rate", type=float, default=5e-4)
@@ -67,19 +69,30 @@ def main() -> None:
     )
     parser.add_argument("--vessel-cldice-weight", type=float, default=0.1)
     parser.add_argument("--vessel-boundary-weight", type=float, default=0.0)
-    parser.add_argument("--segmentation-task", choices=("all", "tools", "vessels"), default="all")
+    parser.add_argument(
+        "--segmentation-task",
+        choices=("all", "tools", "vessels", "tools_no_ilm", "vessel_ilm"),
+        default="all",
+    )
     parser.add_argument("--split-mode", choices=("scenario", "hybrid"), default="scenario")
     parser.add_argument("--validation-fraction", type=float, default=.15)
     parser.add_argument(
-        "--loss-profile", choices=("control", "object_union", "tool_extent"),
+        "--loss-profile",
+        choices=("control", "object_union", "tool_extent", "background_softmax"),
         default="control",
+    )
+    parser.add_argument(
+        "--background-weight", type=float, default=1.0,
+        help="Softmax class weight on the background reference class (background_softmax only).",
     )
     parser.add_argument("--spatial-strategy", choices=("sliding", "full"), default="sliding")
     parser.add_argument(
         "--sampling-regime", choices=("random", "weighted", "structured"),
         default="weighted",
     )
-    parser.add_argument("--augmentation-profile", choices=("hard", "nnunet_v2"), default="hard")
+    parser.add_argument(
+        "--augmentation-profile", choices=("hard", "hard_v2", "nnunet_v2"), default="hard",
+    )
     parser.add_argument("--photometric-identity-probability", type=float, default=.15)
     parser.add_argument(
         "--model-variant",
@@ -89,10 +102,25 @@ def main() -> None:
             "high_resolution_tool_extent", "fsg_net",
             "nnunet_modern", "nnunet_modern_vessel_rest",
             "nnunet_modern_class_refine",
+            "nnunet_v2_tool_extent",
+            "sam2_unet",
         ),
         default="standard",
     )
     args = parser.parse_args()
+    # Tools need the complete frame to judge full instrument extent -- a
+    # random crop could cut off the object the identity decision depends on.
+    # vessel_ilm instead uses native-resolution CROPS (like the old
+    # vessels-only task) so vessel boundary precision isn't sacrificed; the
+    # rare ilm landmark is kept from being missed via a guaranteed-present
+    # crop category (see MONAIFundusPatchDataset categories= below) rather
+    # than by training on the downsampled full frame.
+    small_object_task = args.segmentation_task in ("tools", "tools_no_ilm")
+    # tools_no_ilm additionally skips the trainer's own resize-to-512 step:
+    # the network sees the true native full frame, downsampled only
+    # implicitly through its own strided/pooling layers, so it never loses
+    # the complete tool extent to an explicit fixed-canvas resize.
+    skip_trainer_resize = args.segmentation_task == "tools_no_ilm"
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -116,6 +144,13 @@ def main() -> None:
         "all": complete_dataset.class_names,
         "tools": ("ilm", "forceps", "endoilluminator", "cannula"),
         "vessels": ("vessels",),
+        # Occlusion-aware regrouping: ilm (fovea marker) is not visually
+        # confusable with vessels, so it moves in with the plain-BCE
+        # registration-landmark model instead of the tool-identity model.
+        # forceps/endoilluminator/cannula ARE mutually confusable, so
+        # "tools_no_ilm" is exactly the set that needs softmax exclusivity.
+        "tools_no_ilm": ("forceps", "endoilluminator", "cannula"),
+        "vessel_ilm": ("vessels", "ilm"),
     }[args.segmentation_task]
     dataset = (
         complete_dataset if args.segmentation_task == "all"
@@ -144,7 +179,7 @@ def main() -> None:
     )
     sampler = None
     effective_spatial_strategy = (
-        "full" if args.segmentation_task == "tools" else args.spatial_strategy
+        "full" if small_object_task else args.spatial_strategy
     )
     training_shape = (
         tuple(dataset[0]["input"].shape[-2:])
@@ -157,7 +192,10 @@ def main() -> None:
         augmentation_profile=args.augmentation_profile,
         sampling_regime=args.sampling_regime,
         photometric_identity_probability=args.photometric_identity_probability,
-        preserve_full_frame=args.segmentation_task == "tools",
+        preserve_full_frame=small_object_task,
+        categories=(
+            ("ilm", "major_vessel") if args.segmentation_task == "vessel_ilm" else None
+        ),
     )
     train_loader = DataLoader(
         training_dataset, shuffle=True, **loader_settings,
@@ -180,6 +218,8 @@ def main() -> None:
         "nnunet_modern": FundusNNUNetV2,
         "nnunet_modern_vessel_rest": FundusNNUNetV2VesselRest,
         "nnunet_modern_class_refine": FundusNNUNetV2ClassRefine,
+        "nnunet_v2_tool_extent": FundusNNUNetV2ToolExtent,
+        "sam2_unet": FundusSAM2UNet,
     }[args.model_variant]
     tool_indices = tuple(
         dataset.class_names.index(name)
@@ -187,15 +227,24 @@ def main() -> None:
         if name in dataset.class_names
     )
     model_arguments = dict(pretrained=not args.no_pretrained)
-    if args.model_variant in ("high_resolution_tool_union", "high_resolution_tool_extent"):
-        if args.segmentation_task != "tools":
-            parser.error(f"{args.model_variant} is only valid for the tools task")
+    if args.model_variant == "sam2_unet":
+        model_arguments["checkpoint_path"] = args.sam2_checkpoint
+    if args.model_variant in (
+        "high_resolution_tool_union", "high_resolution_tool_extent", "nnunet_v2_tool_extent",
+    ):
+        if args.segmentation_task not in ("tools", "tools_no_ilm"):
+            parser.error(f"{args.model_variant} is only valid for the tools/tools_no_ilm task")
+        if args.loss_profile == "background_softmax":
+            parser.error(
+                "background_softmax expects a plain per-pixel logit tensor "
+                f"and is incompatible with {args.model_variant}'s structured dict output"
+            )
         model_arguments["tool_indices"] = tool_indices
     model = model_class(len(dataset.class_names), **model_arguments)
     deep_supervision_weights = (
         (8 / 15, 4 / 15, 2 / 15, 1 / 15, 0.)
         if args.model_variant.startswith("nnunet")
-        else (1., .5, .25) if args.model_variant == "fsg_net"
+        else (1., .5, .25) if args.model_variant in ("fsg_net", "sam2_unet")
         else ((1., .5, .25, .125, .0625) if args.model_variant != "standard" else (1., .5, .25))
     )
     canonical_weights = dict(zip(
@@ -203,7 +252,11 @@ def main() -> None:
     ))
     selected_weights = tuple(canonical_weights[name] for name in dataset.class_names)
     has_vessels = "vessels" in dataset.class_names
-    loss = MultilabelSegmentationLoss(
+    loss = ExclusiveClassSegmentationLoss(
+        class_weights=selected_weights,
+        background_weight=args.background_weight,
+        deep_supervision_weights=deep_supervision_weights,
+    ) if args.loss_profile == "background_softmax" else MultilabelSegmentationLoss(
         class_weights=selected_weights,
         vessel_index=dataset.class_names.index("vessels") if has_vessels else 0,
         vessel_cldice_weight=(
@@ -230,11 +283,13 @@ def main() -> None:
         structured_tool_extent_weight=.4 if args.loss_profile == "tool_extent" else 0.,
         structured_tool_boundary_weight=.2 if args.loss_profile == "tool_extent" else 0.,
         structured_tool_identity_weight=.2 if args.loss_profile == "tool_extent" else 0.,
+        structured_tool_identity_dice_weight=.2 if args.loss_profile == "tool_extent" else 0.,
     )
     trainer = SegmentationTrainer(
         model, loss,
         TrainerConfiguration(
             epochs=args.epochs, device=args.device,
+            resize_input=not skip_trainer_resize,
             encoder_learning_rate=args.encoder_learning_rate,
             head_learning_rate=args.head_learning_rate,
             early_stopping_patience=args.early_stopping_patience,
@@ -244,6 +299,10 @@ def main() -> None:
             warmup_epochs=args.warmup_epochs, weight_decay=args.weight_decay,
             use_ema=not args.no_ema,
             calibrate_validation_thresholds=not args.train_all,
+            probability_activation=(
+                "background_reference_softmax" if args.loss_profile == "background_softmax"
+                else "sigmoid"
+            ),
             scheduler_monitor="validation_loss",
             class_names=dataset.class_names,
             vessel_class_name="vessels" if has_vessels else None,
@@ -269,13 +328,17 @@ def main() -> None:
                 "repository": FSGNet.upstream_repository,
                 "commit": FSGNet.upstream_commit,
                 "adaptations": "terminal sigmoid removed; multilabel logits and project deep supervision",
-            } if args.model_variant == "fsg_net" else None),
+            } if args.model_variant == "fsg_net" else {
+                "repository": FundusSAM2UNet.upstream_repository,
+                "commit": FundusSAM2UNet.upstream_commit,
+                "adaptations": "Hiera-Tiny; multiclass raw logits; project deep supervision",
+            } if args.model_variant == "sam2_unet" else None),
             "split_mode": args.split_mode,
             "validation_fraction": args.validation_fraction,
             "loss_profile": args.loss_profile,
             "segmentation_task": args.segmentation_task,
             "spatial_strategy": effective_spatial_strategy,
-            "preserve_full_frame": args.segmentation_task == "tools",
+            "preserve_full_frame": small_object_task,
             "training_shape": list(training_shape),
             "loss_configuration": {
                 "bce": "full", "dice_weight": 1.,
@@ -284,6 +347,9 @@ def main() -> None:
                 "vessel_boundary_weight": args.vessel_boundary_weight,
                 "deep_supervision_weights": list(deep_supervision_weights),
                 "auxiliary_cldice": False,
+                "background_weight": (
+                    args.background_weight if args.loss_profile == "background_softmax" else None
+                ),
             },
             "raw_root": str(args.raw.resolve()),
             "semantic_mask_cache": str(args.mask_cache.resolve()),
@@ -304,7 +370,7 @@ def main() -> None:
             "monai_patch_configuration": {
                 "patch_shape": list(training_shape),
                 "crop_enabled": args.segmentation_task != "tools",
-                "full_frame_preserved": args.segmentation_task == "tools",
+                "full_frame_preserved": small_object_task,
                 "sampling_regime": args.sampling_regime,
                 "structured_categories": (
                     ["tool", "major_vessel", "thin_vessel", "context"]

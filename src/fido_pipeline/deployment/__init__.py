@@ -12,6 +12,7 @@ from .providers import (
     CompositeMaskProvider, MeanProbabilityMerger, SemanticMaskProvider,
     TorchSegmentationPredictor,
 )
+from .submission import FidoSubmissionPreparer, FourSpecialistSubmission, SpecialistRun
 
 __all__ = [
     "FidoPipelineResult", "FidoRegistrationPipeline", "FundusPreprocessor",
@@ -21,4 +22,5 @@ __all__ = [
     "SubmissionBundleBuilder", "SubmissionPipelineFactory",
     "IntegrationTestResult", "SegmentationTestResult", "PipelineIntegrationVisualizer",
     "TrainedPipelineIntegrationTester",
+    "FidoSubmissionPreparer", "FourSpecialistSubmission", "SpecialistRun",
 ]
