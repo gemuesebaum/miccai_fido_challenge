@@ -31,10 +31,14 @@ class ChallengePipelineBenchmarkRunner:
     def __init__(
         self, pipeline, *, raw_root: str | Path, output_directory: str | Path,
         name: str = "pipeline", resume: bool = True, progress_interval: int = 10,
-        metadata: dict | None = None,
+        metadata: dict | None = None, dataset=None,
     ) -> None:
         self.pipeline = pipeline
-        self.dataset = FidoDataset(raw_root)
+        # dataset overrides the default FidoDataset(raw_root) -- must expose
+        # ``.references`` and ``.load(reference) -> FidoCase``. Used e.g. when
+        # raw OCT volumes are unavailable and a precomputed projection cache
+        # must be substituted (see scripts/benchmark_final_pipeline.py).
+        self.dataset = FidoDataset(raw_root) if dataset is None else dataset
         self.output = Path(output_directory)
         self.name = str(name)
         self.resume = bool(resume)

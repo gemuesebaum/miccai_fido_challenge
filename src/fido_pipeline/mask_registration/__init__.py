@@ -28,7 +28,7 @@ from .preprocessing import (
     PassThroughMaskPairProcessor, SelectClassesProcessor,
 )
 from .recipe import MaskRegistrationRecipe
-from .refinement import ClassAwareDiceRefiner, NoRefinement
+from .refinement import ClassAwareDiceRefiner, NoRefinement, SimilarityDiceRefiner
 from .representation import BinaryUnionRepresentation, SemanticColorRepresentation
 
 __all__ = [name for name in globals() if not name.startswith("_")]

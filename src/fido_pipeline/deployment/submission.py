@@ -127,14 +127,27 @@ class FidoSubmissionPreparer:
 
     @staticmethod
     def _validate_specialists(checkpoints: dict[str, Path]) -> None:
+        # Two co-existing class splits: the original vessels-only /
+        # tools+ilm split (older control_*/hybrid_specialists_* runs), and
+        # the current vessel+ilm / tools-no-ilm split (hierarchy_redesign_01,
+        # background_softmax_01, ...) this pipeline's registration decision
+        # tree (RegistrationEvidenceAnalyzer's bilateral ILM handling) is
+        # built around. Both remain valid so older runs still package.
         expected = {
-            "fundus_vessels": ({"vessels"},), "oct_vessels": ({"vessels"},),
-            "fundus_tools": ({"ilm", "forceps", "endoilluminator", "cannula"},),
+            "fundus_vessels": ({"vessels"}, {"vessels", "ilm"}),
+            "oct_vessels": ({"vessels"}, {"vessels", "ilm"}),
+            "fundus_tools": (
+                {"ilm", "forceps", "endoilluminator", "cannula"},
+                {"forceps", "endoilluminator", "cannula"},
+                {"forceps", "cannula"},
+            ),
             # Native OCT semantics contain no endoilluminator examples, but a
             # future model may expose the canonical empty/learned channel.
             "oct_tools": (
                 {"ilm", "forceps", "cannula"},
                 {"ilm", "forceps", "endoilluminator", "cannula"},
+                {"forceps", "cannula"},
+                {"forceps", "endoilluminator", "cannula"},
             ),
         }
         for name, checkpoint in checkpoints.items():

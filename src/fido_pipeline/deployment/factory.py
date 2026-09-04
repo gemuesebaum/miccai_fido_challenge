@@ -9,7 +9,7 @@ import torch
 
 from fido_pipeline.benchmarking import RecipeRegistry
 from fido_pipeline.mask_registration import (
-    RegistrationEvidenceAnalyzer, RuleBasedMaskRegistrationPipeline,
+    FailureBranch, RegistrationEvidenceAnalyzer, RuleBasedMaskRegistrationPipeline,
     VesselFirstRegistrationPolicy,
 )
 from fido_pipeline.training.models import (
@@ -62,7 +62,12 @@ class SubmissionPipelineFactory:
         bundle = torch.load(model_path, map_location="cpu", weights_only=False)
         return self.from_bundle(bundle)
 
-    def from_bundle(self, bundle: dict) -> FidoRegistrationPipeline:
+    def providers_from_bundle(self, bundle: dict):
+        """Build just the two mask providers (no registration) from a bundle.
+
+        Reused by ``from_bundle`` and by anything (e.g. FidoPipelineRecipe)
+        that wants to compose its own registration pipeline around them.
+        """
         if int(bundle.get("schema_version", 0)) != 1:
             raise ValueError("unsupported submission model bundle schema")
         configuration = dict(bundle.get("configuration", {}))
@@ -95,14 +100,26 @@ class SubmissionPipelineFactory:
             tta=configuration.get("oct_tta", "none"),
             postprocessing=postprocessing, keep_largest_component=keep_largest_component,
         )
+        return fundus, oct_provider
+
+    def from_bundle(self, bundle: dict) -> FidoRegistrationPipeline:
+        fundus, oct_provider = self.providers_from_bundle(bundle)
+        configuration = dict(bundle.get("configuration", {}))
         recipe_name = configuration.get("registration_recipe", "hpo_winner_auc06740")
         registration = RecipeRegistry().build(
             recipe_name, roma_repository=self.roma_repository, device=self.device,
         )
         adaptive = dict(configuration.get("adaptive_registration", {}))
         if adaptive.get("enabled", False):
+            # Local import: pipeline_recipe.py imports this module, so this
+            # stays a call-time dependency rather than a circular one.
+            from .pipeline_recipe import default_registration_branches
+
+            branches = default_registration_branches(
+                roma_repository=self.roma_repository, device=self.device,
+            )
             registration = RuleBasedMaskRegistrationPipeline(
-                registration,
+                VesselFirstRegistrationPolicy((*branches, FailureBranch())),
                 evidence_analyzer=RegistrationEvidenceAnalyzer(
                     minimum_vessel_pixels=int(adaptive.get("minimum_vessel_pixels", 100)),
                     minimum_tool_pixels=int(adaptive.get("minimum_tool_pixels", 200)),
@@ -110,9 +127,10 @@ class SubmissionPipelineFactory:
                         adaptive.get("tool_discovery_dilation_px", 50)
                     ),
                 ),
-                policy=VesselFirstRegistrationPolicy(),
-                tool_guided_crop_shape=tuple(adaptive.get("tool_guided_crop_shape", (512, 512))),
-                tool_only_crop_shape=tuple(adaptive.get("tool_only_crop_shape", (256, 256))),
+                # tool_only/generic_tool_fallback already fit their final
+                # answer directly (see default_registration_branches'
+                # tool_only_homography_estimator) -- no follow-up pass needed.
+                refine_tool_only="never", follow_up_refiner=None,
                 verbose=bool(adaptive.get("verbose", False)),
             )
         return FidoRegistrationPipeline(

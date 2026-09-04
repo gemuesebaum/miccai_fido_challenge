@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from time import perf_counter
 
@@ -76,11 +77,14 @@ class ClassAwareDiceHomographyRefiner(TransformRefiner):
         early_stopping_patience: int | None = 30,
         minimum_delta: float = 1e-5,
         squareness_weight: float = 0.0,
+        max_corner_offset_px: float | None = None,
     ) -> None:
         if iterations <= 0 or learning_rate <= 0:
             raise ValueError("iterations and learning_rate must be positive")
         if min(optimization_shape) <= 1:
             raise ValueError("optimization_shape must contain dimensions > 1")
+        if max_corner_offset_px is not None and max_corner_offset_px <= 0:
+            raise ValueError("max_corner_offset_px must be positive")
         self.iterations = int(iterations)
         self.learning_rate = float(learning_rate)
         self.optimization_shape = tuple(map(int, optimization_shape))
@@ -97,6 +101,14 @@ class ClassAwareDiceHomographyRefiner(TransformRefiner):
         # parallelogram without constraining size or aspect ratio at all.
         # 0.0 (default) leaves every other refiner's behavior unchanged.
         self.squareness_weight = float(squareness_weight)
+        # HARD leash on each corner's movement (in optimization_shape pixels)
+        # away from the initial fit, on top of (not instead of) the soft L2
+        # `regularization` pull -- unlike regularization, which only
+        # discourages large moves, this makes it impossible for the
+        # optimizer to wander an unbounded distance from a trusted initial
+        # homography while iterating/converging. None (default) = no clamp,
+        # the historical behavior.
+        self.max_corner_offset_px = None if max_corner_offset_px is None else float(max_corner_offset_px)
 
     def refine(
         self,
@@ -183,6 +195,9 @@ class ClassAwareDiceHomographyRefiner(TransformRefiner):
         for _ in range(self.iterations):
             objective()
             optimizer.step()
+            if self.max_corner_offset_px is not None:
+                with torch.no_grad():
+                    corner_offsets.clamp_(-self.max_corner_offset_px, self.max_corner_offset_px)
             with torch.no_grad():
                 evaluated_points = target_corners + corner_offsets
                 evaluated_matrix = _homography_from_four_points(
@@ -302,3 +317,240 @@ class ClassAwareDiceHomographyRefiner(TransformRefiner):
         moving_scale = scale(moving_shape, target_moving_shape)
         fixed_scale = scale(fixed_shape, target_fixed_shape)
         return fixed_scale @ np.asarray(homography, dtype=np.float64) @ np.linalg.inv(moving_scale)
+
+
+class SimilarityDiceHomographyRefiner(TransformRefiner):
+    """Refine moving-to-fixed homography by optimizing Dice per semantic
+    class, restricted to a similarity transform (rotation + uniform scale +
+    translation, 4 DOF).
+
+    Same per-class Dice objective as ``ClassAwareDiceHomographyRefiner``,
+    but letting each of the 4 corners move independently (its parametrization)
+    can reintroduce exactly the shear/perspective distortion a
+    similarity-constrained initial fit (``SimilarityHomographyEstimator`` /
+    ``SimilarityCorrespondenceHomographyRefiner``) was built to avoid --
+    appropriate when the active mask region is small/localized (e.g. a
+    single instrument, no other shared structure) and the initial fit is
+    already a trusted similarity transform this should only polish, not
+    re-distort. The output is always exactly square by construction.
+    ``max_corner_offset_px`` additionally hard-bounds (on top of the usual
+    soft ``regularization``) how far the rotated/scaled corners may move
+    from the initial fit's own corners.
+    """
+
+    def __init__(
+        self,
+        *,
+        iterations: int = 150,
+        learning_rate: float = 0.05,
+        optimization_shape: tuple[int, int] = (256, 256),
+        class_indices: Sequence[int] | None = None,
+        class_weights: Sequence[float] | None = None,
+        device: str | None = None,
+        smooth: float = 1.0,
+        regularization: float = 1e-4,
+        early_stopping_patience: int | None = 30,
+        minimum_delta: float = 1e-5,
+        max_corner_offset_px: float | None = None,
+    ) -> None:
+        if iterations <= 0 or learning_rate <= 0:
+            raise ValueError("iterations and learning_rate must be positive")
+        if min(optimization_shape) <= 1:
+            raise ValueError("optimization_shape must contain dimensions > 1")
+        if max_corner_offset_px is not None and max_corner_offset_px <= 0:
+            raise ValueError("max_corner_offset_px must be positive")
+        self.iterations = int(iterations)
+        self.learning_rate = float(learning_rate)
+        self.optimization_shape = tuple(map(int, optimization_shape))
+        self.class_indices = None if class_indices is None else tuple(class_indices)
+        self.class_weights = None if class_weights is None else tuple(class_weights)
+        self.device_name = device
+        self.smooth = float(smooth)
+        self.regularization = float(regularization)
+        self.early_stopping_patience = early_stopping_patience
+        self.minimum_delta = float(minimum_delta)
+        self.max_corner_offset_px = None if max_corner_offset_px is None else float(max_corner_offset_px)
+
+    def refine(
+        self,
+        initial: RegistrationResult,
+        fixed: NDArray[np.generic],
+        moving: NDArray[np.generic],
+    ) -> RegistrationResult:
+        """Refine using ``fixed`` and ``moving`` arrays shaped ``(C,H,W)``."""
+        import torch
+        import torch.nn.functional as functional
+
+        started = perf_counter()
+        fixed_np = ClassAwareDiceHomographyRefiner._as_probabilities(fixed, "fixed")
+        moving_np = ClassAwareDiceHomographyRefiner._as_probabilities(moving, "moving")
+        if fixed_np.shape[0] != moving_np.shape[0]:
+            raise ValueError("fixed and moving must contain the same number of classes")
+        indices = self.class_indices or tuple(range(fixed_np.shape[0]))
+        if not indices or min(indices) < 0 or max(indices) >= fixed_np.shape[0]:
+            raise ValueError("class_indices are empty or outside the available channels")
+        fixed_np, moving_np = fixed_np[list(indices)], moving_np[list(indices)]
+
+        device = torch.device(
+            self.device_name or ("cuda" if torch.cuda.is_available() else "cpu")
+        )
+        if device.type == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA was requested but is unavailable")
+        fixed_tensor = torch.as_tensor(fixed_np, device=device)[None]
+        moving_tensor = torch.as_tensor(moving_np, device=device)[None]
+        fixed_tensor = functional.interpolate(
+            fixed_tensor, size=self.optimization_shape, mode="bilinear", align_corners=True
+        )
+        moving_tensor = functional.interpolate(
+            moving_tensor, size=self.optimization_shape, mode="bilinear", align_corners=True
+        )
+
+        weights = torch.ones(len(indices), device=device)
+        if self.class_weights is not None:
+            if len(self.class_weights) != len(indices):
+                raise ValueError("class_weights length must equal selected class count")
+            weights = torch.as_tensor(self.class_weights, dtype=torch.float32, device=device)
+        weights = weights / weights.sum().clamp_min(1e-8)
+
+        full_fixed_shape = fixed_np.shape[1:]
+        full_moving_shape = moving_np.shape[1:]
+        initial_opt = ClassAwareDiceHomographyRefiner._rescale_homography(
+            initial.homography,
+            moving_shape=full_moving_shape,
+            fixed_shape=full_fixed_shape,
+            target_moving_shape=self.optimization_shape,
+            target_fixed_shape=self.optimization_shape,
+        )
+
+        # Rotate/scale about the moving mask's own foreground-weighted
+        # centroid, not the canvas origin -- the active class typically
+        # occupies a small, off-center region (e.g. one instrument), and
+        # parametrizing rotation about a distant pivot couples the rotation
+        # and translation gradients badly, just as with a clustered
+        # correspondence set.
+        height, width = self.optimization_shape
+        yy, xx = torch.meshgrid(
+            torch.arange(height, device=device, dtype=torch.float32),
+            torch.arange(width, device=device, dtype=torch.float32),
+            indexing="ij",
+        )
+        support = moving_tensor[0].amax(dim=0)
+        support_mass = support.sum().clamp_min(1e-6)
+        centroid_moving = torch.stack([
+            (support * xx).sum() / support_mass, (support * yy).sum() / support_mass,
+        ])
+
+        a = (initial_opt[0, 0] + initial_opt[1, 1]) / 2.0
+        b = (initial_opt[1, 0] - initial_opt[0, 1]) / 2.0
+        scale0 = max(math.hypot(a, b), 1e-6)
+        theta0 = math.atan2(b, a)
+        initial_matrix_t = torch.as_tensor(initial_opt, dtype=torch.float32, device=device)
+        translation0 = _transform_points(initial_matrix_t, centroid_moving.unsqueeze(0)).squeeze(0)
+
+        theta = torch.nn.Parameter(torch.tensor(theta0, dtype=torch.float32, device=device))
+        log_scale = torch.nn.Parameter(torch.tensor(math.log(scale0), dtype=torch.float32, device=device))
+        translation = torch.nn.Parameter(translation0.clone())
+        theta0_t, log_scale0_t, translation0_t = (
+            theta.detach().clone(), log_scale.detach().clone(), translation.detach().clone(),
+        )
+        optimizer = torch.optim.Adam([theta, log_scale, translation], lr=self.learning_rate)
+
+        def matrix_from_params(theta, log_scale, translation):
+            scale = torch.exp(log_scale)
+            cos, sin = torch.cos(theta), torch.sin(theta)
+            linear = torch.stack([
+                torch.stack([scale * cos, -scale * sin]),
+                torch.stack([scale * sin, scale * cos]),
+            ])
+            offset = translation - linear @ centroid_moving
+            row0 = torch.stack([linear[0, 0], linear[0, 1], offset[0]])
+            row1 = torch.stack([linear[1, 0], linear[1, 1], offset[1]])
+            row2 = torch.tensor([0.0, 0.0, 1.0], device=translation.device)
+            return torch.stack([row0, row1, row2])
+
+        def corner_offset_from_initial(matrix):
+            source_corners = torch.tensor(
+                [[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]],
+                dtype=torch.float32, device=device,
+            )
+            initial_points = _transform_points(initial_matrix_t, source_corners)
+            current_points = _transform_points(matrix, source_corners)
+            return (current_points - initial_points).norm(dim=1).max()
+
+        def dice_loss(matrix):
+            warped = ClassAwareDiceHomographyRefiner._warp(moving_tensor, matrix, self.optimization_shape)
+            dice = ClassAwareDiceHomographyRefiner._per_class_dice(fixed_tensor, warped, self.smooth)
+            return 1.0 - torch.sum(weights * dice), dice
+
+        history: list[float] = []
+        with torch.no_grad():
+            initial_matrix = matrix_from_params(theta, log_scale, translation)
+            before_loss, before_dice = dice_loss(initial_matrix)
+        best_loss = float(before_loss)
+        best_params = (theta0_t.clone(), log_scale0_t.clone(), translation0_t.clone())
+        stale = 0
+
+        for _ in range(self.iterations):
+            optimizer.zero_grad(set_to_none=True)
+            matrix = matrix_from_params(theta, log_scale, translation)
+            loss, _ = dice_loss(matrix)
+            loss = loss + self.regularization * (
+                (theta - theta0_t).square()
+                + (log_scale - log_scale0_t).square()
+                + (translation - translation0_t).square().sum()
+            )
+            loss.backward()
+            optimizer.step()
+            if self.max_corner_offset_px is not None:
+                with torch.no_grad():
+                    matrix = matrix_from_params(theta, log_scale, translation)
+                    excess = corner_offset_from_initial(matrix) - self.max_corner_offset_px
+                    if excess > 0:
+                        # Shrink scale/translation deviation proportionally
+                        # rather than clamping each parameter independently
+                        # (they jointly determine corner displacement).
+                        shrink = self.max_corner_offset_px / (self.max_corner_offset_px + excess)
+                        theta.data = theta0_t + (theta.data - theta0_t) * shrink
+                        log_scale.data = log_scale0_t + (log_scale.data - log_scale0_t) * shrink
+                        translation.data = translation0_t + (translation.data - translation0_t) * shrink
+            value = float(loss.detach())
+            history.append(value)
+            if value < best_loss - self.minimum_delta:
+                best_loss, stale = value, 0
+                best_params = (theta.detach().clone(), log_scale.detach().clone(), translation.detach().clone())
+            else:
+                stale += 1
+            if self.early_stopping_patience is not None and stale >= self.early_stopping_patience:
+                break
+
+        with torch.no_grad():
+            final_opt_tensor = matrix_from_params(*best_params)
+            after_loss, after_dice = dice_loss(final_opt_tensor)
+        final_opt = final_opt_tensor.detach().cpu().numpy().astype(np.float64)
+        final_full = ClassAwareDiceHomographyRefiner._rescale_homography(
+            final_opt,
+            moving_shape=self.optimization_shape,
+            fixed_shape=self.optimization_shape,
+            target_moving_shape=full_moving_shape,
+            target_fixed_shape=full_fixed_shape,
+        )
+        return RegistrationResult(
+            homography=final_full / final_full[2, 2],
+            method="similarity_dice",
+            runtime_ms=(perf_counter() - started) * 1000,
+            success=np.isfinite(final_full).all(),
+            diagnostics={
+                "device": str(device),
+                "iterations": len(history),
+                "optimization_shape": self.optimization_shape,
+                "selected_class_indices": indices,
+                "loss_history": history,
+                "dice_before": before_dice.detach().cpu().numpy(),
+                "dice_after": after_dice.detach().cpu().numpy(),
+                "mean_dice_before": float(torch.sum(weights * before_dice)),
+                "mean_dice_after": float(torch.sum(weights * after_dice)),
+                "rotation_degrees": math.degrees(float(best_params[0])),
+                "scale": float(torch.exp(best_params[1])),
+                "initial_method": initial.method,
+            },
+        )

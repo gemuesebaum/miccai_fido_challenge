@@ -60,3 +60,38 @@ class OCTProjectionPreprocessor(ModalityPreprocessor):
                 ("flip_horizontal",) if self.flip_horizontal else ()
             ),
         }
+
+
+class PrecomputedOCTProjectionPreprocessor(ModalityPreprocessor):
+    """Apply only the orientation fix to an already-computed (C,H,W)
+    projection bank, skipping the raw-volume -> projection step entirely.
+
+    Use in place of ``OCTProjectionPreprocessor`` when the raw OCT volume is
+    unavailable (e.g. pruned after caching -- see
+    ``scripts/cache_oct_projections_and_prune.py``) and a cached projection
+    is fed in as the "oct_volume" input instead. The training-time loader
+    that reads this same cache (``training/datasets.py``) never flips it,
+    so this class applies the identical ``flip_horizontal`` correction
+    ``OCTProjectionPreprocessor`` applies to a live-computed projection --
+    confirmed empirically to be the right convention on raw input -- so the
+    model sees the same orientation regardless of which source produced the
+    projection.
+    """
+
+    def __init__(self, *, flip_horizontal: bool = True) -> None:
+        self.flip_horizontal = bool(flip_horizontal)
+
+    def prepare(self, source: np.ndarray) -> tuple[np.ndarray, dict]:
+        channels = np.asarray(source, dtype=np.float32)
+        if channels.ndim != 3:
+            raise ValueError("precomputed OCT projection must have shape (C,H,W)")
+        if self.flip_horizontal:
+            channels = np.flip(channels, axis=2)
+        return np.ascontiguousarray(channels), {
+            "source_shape": tuple(source.shape),
+            "prepared_shape": tuple(channels.shape),
+            "orientation_operations": (
+                ("flip_horizontal",) if self.flip_horizontal else ()
+            ),
+            "precomputed": True,
+        }

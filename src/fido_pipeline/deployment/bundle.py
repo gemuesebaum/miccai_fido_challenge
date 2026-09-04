@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 
 import torch
@@ -69,12 +70,16 @@ class SubmissionBundleBuilder:
         self._fundus: list[dict] = []
         self._oct: list[dict] = []
 
-    def add_fundus(self, checkpoint, *, architecture: str | None = None):
-        self._fundus.append(self._model_spec(checkpoint, architecture, modality="fundus"))
+    def add_fundus(self, checkpoint, *, architecture: str | None = None, threshold=None):
+        self._fundus.append(
+            self._model_spec(checkpoint, architecture, modality="fundus", threshold=threshold)
+        )
         return self
 
-    def add_oct(self, checkpoint, *, architecture: str | None = None):
-        self._oct.append(self._model_spec(checkpoint, architecture, modality="oct"))
+    def add_oct(self, checkpoint, *, architecture: str | None = None, threshold=None):
+        self._oct.append(
+            self._model_spec(checkpoint, architecture, modality="oct", threshold=threshold)
+        )
         return self
 
     def build(self) -> dict:
@@ -94,7 +99,7 @@ class SubmissionBundleBuilder:
         return destination
 
     @staticmethod
-    def _model_spec(checkpoint, architecture, *, modality: str):
+    def _model_spec(checkpoint, architecture, *, modality: str, threshold=None):
         checkpoint = Path(checkpoint)
         payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
         configuration = payload.get("configuration", {})
@@ -107,6 +112,15 @@ class SubmissionBundleBuilder:
             thresholds = json.loads(thresholds_path.read_text()).get(
                 "threshold_by_class", {}
             )
+        # None (default) = the checkpoint's own tuned/calibrated thresholds
+        # above, untouched. A float overrides every class uniformly; a
+        # {class_name: threshold} mapping overrides individually.
+        if threshold is not None:
+            thresholds = (
+                {**thresholds, **{name: float(value) for name, value in threshold.items()}}
+                if isinstance(threshold, Mapping)
+                else {name: float(threshold) for name in class_names}
+            )
         run_metadata = {}
         run_json_path = checkpoint.parent / "run.json"
         if run_json_path.is_file():
@@ -116,7 +130,13 @@ class SubmissionBundleBuilder:
                 run_metadata = {}
         if architecture is None:
             variant_key = "model_variant" if modality == "fundus" else "enface_model_variant"
-            variant = run_metadata.get(variant_key) or payload.get("model_variant", "standard")
+            # NOT payload.get("model_variant"): that field on the checkpoint
+            # itself means "which snapshot" ("standard" vs "ema", set by
+            # Trainer._checkpoint), a different thing entirely from run.json's
+            # architecture-choice variant -- falling back to it silently
+            # picked the wrong architecture for "standard"/best.pt (coincides
+            # with a real table key) and loudly failed for "ema"/final_ema.pt.
+            variant = run_metadata.get(variant_key, "standard")
             table = FUNDUS_VARIANT_TO_ARCHITECTURE if modality == "fundus" else OCT_VARIANT_TO_ARCHITECTURE
             try:
                 architecture = table[variant]

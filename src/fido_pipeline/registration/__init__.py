@@ -1,13 +1,18 @@
 from .baseclass import RegistrationResult, TransformEstimator, TransformRefiner
-from .class_dice import ClassAwareDiceHomographyRefiner
-from .point_refinement import CorrespondencePointHomographyRefiner
+from .class_dice import ClassAwareDiceHomographyRefiner, SimilarityDiceHomographyRefiner
+from .point_refinement import (
+    CorrespondencePointHomographyRefiner, SimilarityCorrespondenceHomographyRefiner,
+)
 from .simpleitk_vessel import SimpleITKVesselRegistrar
-from .homography import AllCorrespondenceHomographyEstimator, OpenCVHomographyEstimator
+from .homography import (
+    AllCorrespondenceHomographyEstimator, OpenCVHomographyEstimator, SimilarityHomographyEstimator,
+)
 
 __all__ = [
     "AllCorrespondenceHomographyEstimator", "ClassAwareDiceHomographyRefiner",
-    "CorrespondencePointHomographyRefiner",
+    "CorrespondencePointHomographyRefiner", "SimilarityCorrespondenceHomographyRefiner",
+    "SimilarityDiceHomographyRefiner",
     "SimpleITKVesselRegistrar",
-    "OpenCVHomographyEstimator",
+    "OpenCVHomographyEstimator", "SimilarityHomographyEstimator",
     "RegistrationResult", "TransformEstimator", "TransformRefiner",
 ]

@@ -4,22 +4,19 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from copy import copy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any
 
 import cv2
 import numpy as np
 
-from fido_pipeline.registration import CorrespondencePointHomographyRefiner
+from fido_pipeline.registration import (
+    CorrespondencePointHomographyRefiner, SimilarityCorrespondenceHomographyRefiner,
+)
 
-from .correspondence import FundusToolTipCropper, RoMaTestTimeAugmentationProvider
-from .filters import SemanticEndpointEvidenceFilter
 from .models import MaskPair, MaskRegistrationResult
 from .pipeline import MaskRegistrationPipeline
-from .preprocessing import PassThroughMaskPairProcessor
-from .refinement import NoRefinement
 
 
 TOOL_CLASSES = ("forceps", "endoilluminator", "cannula")
@@ -58,45 +55,46 @@ class RegistrationPlan:
 
     branch: str
     active_classes: tuple[str, ...]
-    use_tool_tip_crop: bool
     generic_tool_class: bool = False
     reason: str = ""
-    # Classes whose bilateral extent (+ a margin) the tip crop must be grown
-    # to fully contain, beyond the usual tip-centered crop_shape.
-    crop_must_contain: tuple[str, ...] = ()
     # True for a tight, single-tool "rescue" match: strict same-class/
-    # radius-0 endpoint filtering, active_class_indices restricted to just
-    # the tool class(es) during matching, and no refinement on this initial
-    # fit (see skip_refinement / supports_followup_refinement below).
+    # radius-0 endpoint filtering (baked into the branch's own pipeline) and
+    # active_class_indices restricted to just the tool class(es) during
+    # matching (see RuleBasedMaskRegistrationPipeline._matching_pair).
     matching_only: bool = False
-    # True: this branch's initial fit skips the recipe's own refiner
-    # (NoRefinement instead), regardless of matching_only.
-    skip_refinement: bool = False
     # True: this branch is eligible for RuleBasedMaskRegistrationPipeline's
     # separate follow-up bilateral refinement pass (refine_tool_only/
-    # tool_only_refiner) after a successful initial fit.
+    # follow_up_refiner) after a successful initial fit.
     supports_followup_refinement: bool = False
 
 
 class RegistrationBranch(ABC):
     """One scenario in the decision tree: detect it, adjust the mask, then
-    hand off to the shared "standard" matching machinery.
+    register with this branch's own, fully pre-built ``MaskRegistrationPipeline``.
 
-    Concrete branches implement ``matches``/``reason``/``active_classes``;
-    the remaining class attributes declare how the shared matching machinery
-    (``RuleBasedMaskRegistrationPipeline._pipeline_for``/``_strategy_pair``)
-    should be configured for this scenario. Swap the ordered branch list on
+    Concrete branches implement ``matches``/``reason``/``active_classes``; the
+    crop, correspondence filters, and refiner that used to be reconstructed
+    per-call from scalar knobs now simply live on whatever ``pipeline`` this
+    branch was constructed with -- inspect or replace
+    ``branch.pipeline.recipe.<field>`` directly. Two branches that need
+    identical matching behavior (e.g. ``tool_only``/``generic_tool_fallback``)
+    can be handed the very same ``MaskRegistrationPipeline`` instance; two
+    that differ only in, say, crop shape can share every other object
+    (matcher, representation, refiner, filters) and differ only in their
+    ``correspondence_provider``. Swap the ordered branch list on
     ``VesselFirstRegistrationPolicy`` to add, remove, or replace a scenario
     without touching anything else.
     """
 
     name: str
-    use_tool_tip_crop: bool = False
-    crop_must_contain: tuple[str, ...] = ()
     generic_tool_class: bool = False
     matching_only: bool = False
-    skip_refinement: bool = False
     supports_followup_refinement: bool = False
+
+    def __init__(self, pipeline: MaskRegistrationPipeline | None = None) -> None:
+        # None only for a branch that never reaches registration itself
+        # (FailureBranch stops the pipeline before any pipeline is used).
+        self.pipeline = pipeline
 
     @abstractmethod
     def matches(self, evidence: "RegistrationEvidence") -> bool:
@@ -116,12 +114,9 @@ class RegistrationBranch(ABC):
         return RegistrationPlan(
             branch=self.name,
             active_classes=self.active_classes(evidence),
-            use_tool_tip_crop=self.use_tool_tip_crop,
             generic_tool_class=self.generic_tool_class,
             reason=self.reason(evidence),
-            crop_must_contain=self.crop_must_contain,
             matching_only=self.matching_only,
-            skip_refinement=self.skip_refinement,
             supports_followup_refinement=self.supports_followup_refinement,
         )
 
@@ -132,13 +127,13 @@ class MultiToolFallbackBranch(RegistrationBranch):
     Identity is genuinely ambiguous (which component is "the" shared tool?),
     so rather than guess a crop or an identity, this matches every
     bilaterally-present class -- vessels and/or ILM and/or every bilateral
-    tool class at once -- with no crop and no refinement: a safe,
-    unopinionated fallback. Checked first, independent of vessel adequacy,
-    since ambiguous tool evidence is risky regardless of what else is present.
+    tool class at once. Its own pipeline carries no crop and a
+    ``NoRefinement`` refiner: a safe, unopinionated fallback. Checked first,
+    independent of vessel adequacy, since ambiguous tool evidence is risky
+    regardless of what else is present.
     """
 
     name = "multi_tool_fallback"
-    skip_refinement = True
 
     def matches(self, evidence: "RegistrationEvidence") -> bool:
         multi_tool = len(evidence.fixed_tools) > 1 or len(evidence.moving_tools) > 1
@@ -159,7 +154,6 @@ class ToolGuidedVesselBranch(RegistrationBranch):
     """Adequate bilateral vessels + one unambiguous shared tool: crop + normal refinement."""
 
     name = "tool_guided_vessel"
-    use_tool_tip_crop = True
 
     def matches(self, evidence: "RegistrationEvidence") -> bool:
         return evidence.vessels_adequate and evidence.exact_tool_class is not None
@@ -199,8 +193,6 @@ class ToolIlmGuidedBranch(RegistrationBranch):
     """
 
     name = "tool_ilm_guided"
-    use_tool_tip_crop = True
-    crop_must_contain = ("ilm",)
 
     def matches(self, evidence: "RegistrationEvidence") -> bool:
         return (
@@ -226,9 +218,7 @@ class ToolOnlyBranch(RegistrationBranch):
     """
 
     name = "tool_only"
-    use_tool_tip_crop = True
     matching_only = True
-    skip_refinement = True
     supports_followup_refinement = True
 
     def matches(self, evidence: "RegistrationEvidence") -> bool:
@@ -248,10 +238,8 @@ class GenericToolFallbackBranch(RegistrationBranch):
     predicted class disagrees between them."""
 
     name = "generic_tool_fallback"
-    use_tool_tip_crop = True
     generic_tool_class = True
     matching_only = True
-    skip_refinement = True
     supports_followup_refinement = True
 
     def matches(self, evidence: "RegistrationEvidence") -> bool:
@@ -454,22 +442,20 @@ class RegistrationEvidenceAnalyzer:
 
 
 class VesselFirstRegistrationPolicy:
-    """Try each branch in order; the first whose ``matches`` fires wins.
+    """Try each branch, IN ORDER, until one's ``matches`` fires.
 
-    Default precedence: MultiToolFallback, ToolGuidedVessel, VesselPrimary,
-    ToolIlmGuided, ToolOnly, GenericToolFallback, Failure (always matches,
-    so it must stay last). Pass a custom ``branches`` sequence to add,
-    remove, or swap a scenario without touching this class or
-    RuleBasedMaskRegistrationPipeline at all.
+    Recommended precedence: MultiToolFallback, ToolGuidedVessel,
+    VesselPrimary, ToolIlmGuided, ToolOnly, GenericToolFallback, Failure
+    (always matches, so it must stay last). Each branch must already carry
+    its own pre-built ``MaskRegistrationPipeline`` (see
+    ``deployment.pipeline_recipe.default_registration_branches`` for the
+    tuned default set, or build your own) -- nothing here constructs a
+    pipeline on your behalf, so it is always visible which objects
+    ``choose()`` will hand off to.
     """
 
-    DEFAULT_BRANCHES: tuple[RegistrationBranch, ...] = (
-        MultiToolFallbackBranch(), ToolGuidedVesselBranch(), VesselPrimaryBranch(),
-        ToolIlmGuidedBranch(), ToolOnlyBranch(), GenericToolFallbackBranch(), FailureBranch(),
-    )
-
-    def __init__(self, branches: Sequence[RegistrationBranch] | None = None) -> None:
-        self.branches = tuple(self.DEFAULT_BRANCHES if branches is None else branches)
+    def __init__(self, branches: Sequence[RegistrationBranch]) -> None:
+        self.branches = tuple(branches)
 
     def choose(self, evidence: RegistrationEvidence) -> RegistrationPlan:
         for branch in self.branches:
@@ -482,39 +468,38 @@ class VesselFirstRegistrationPolicy:
 
 
 class RuleBasedMaskRegistrationPipeline:
-    """Adaptive wrapper around a proven recipe-driven registration pipeline."""
+    """Evidence-driven decision tree: every branch owns its own pipeline.
+
+    ``policy`` supplies the ordered ``RegistrationBranch`` list; each branch
+    already carries the ``MaskRegistrationPipeline`` it registers with (see
+    ``RegistrationBranch``/``VesselFirstRegistrationPolicy``). This class
+    only does the evidence -> branch -> mask-shaping bookkeeping shared by
+    every scenario, plus the optional cross-cutting follow-up refinement
+    pass below -- it builds no pipeline objects itself.
+    """
 
     def __init__(
-        self, base_pipeline: MaskRegistrationPipeline, *,
+        self, policy: VesselFirstRegistrationPolicy, *,
         evidence_analyzer: RegistrationEvidenceAnalyzer | None = None,
-        policy: VesselFirstRegistrationPolicy | None = None,
-        tool_guided_crop_shape: tuple[int, int] = (512, 512),
-        tool_only_crop_shape: tuple[int, int] = (256, 256),
-        tool_crop_shape: tuple[int, int] | None = None,
         verbose: bool = True,
         refine_tool_only: str = "auto",
-        tool_only_refiner=None,
+        follow_up_refiner=None,
     ) -> None:
-        self.base_pipeline = base_pipeline
+        self.policy = policy
+        self._branches_by_name = {branch.name: branch for branch in policy.branches}
         self.evidence_analyzer = evidence_analyzer or RegistrationEvidenceAnalyzer()
-        self.policy = policy or VesselFirstRegistrationPolicy()
-        # Overrides the refiner used ONLY for the tool-only/generic-tool-
-        # fallback follow-up pass (see refine_tool_only above); every other
-        # branch keeps using base_pipeline.recipe.refiner unchanged. None
-        # (default) = use base_pipeline.recipe.refiner there too, i.e. no
-        # behavior change. Accepts either a standard MaskHomographyRefiner
+        # The refiner for the SECOND-pass bilateral refinement that can
+        # follow a successful tool-only/generic-tool-fallback initial fit
+        # (see refine_tool_only below). Explicit and required whenever that
+        # pass can run -- no implicit reach into some other branch's own
+        # refiner. Accepts either a standard MaskHomographyRefiner
         # (mask-Dice overlap, e.g. ClassAwareDiceRefiner with
         # squareness_weight>0) or a CorrespondencePointHomographyRefiner
         # (fits directly against the same RoMa correspondences that
         # produced the initial homography -- a stronger, lower-noise signal
         # than Dice overlap on a single small instrument mask; dispatched
         # automatically below by type).
-        self.tool_only_refiner = tool_only_refiner
-        # ``tool_crop_shape`` remains a compatibility alias for older callers.
-        if tool_crop_shape is not None:
-            tool_guided_crop_shape = tool_only_crop_shape = tool_crop_shape
-        self.tool_guided_crop_shape = tuple(tool_guided_crop_shape)
-        self.tool_only_crop_shape = tuple(tool_only_crop_shape)
+        self.follow_up_refiner = follow_up_refiner
         self.verbose = bool(verbose)
         # Controls the SECOND-pass bilateral Dice refinement that can follow
         # a successful tool-only/generic-tool-fallback initial fit (the
@@ -530,6 +515,11 @@ class RuleBasedMaskRegistrationPipeline:
         #   fit on the cropped tool-only correspondences is the final answer.
         if refine_tool_only not in ("auto", "always", "never"):
             raise ValueError("refine_tool_only must be 'auto', 'always', or 'never'")
+        if refine_tool_only != "never" and follow_up_refiner is None:
+            raise ValueError(
+                "follow_up_refiner is required unless refine_tool_only='never' -- "
+                "there is no implicit default refiner to fall back to"
+            )
         self.refine_tool_only = refine_tool_only
         self.last_trace: RegistrationTrace | None = None
 
@@ -554,8 +544,10 @@ class RuleBasedMaskRegistrationPipeline:
             self._matching_pair(strategy_pair, plan) if plan.matching_only else strategy_pair
         )
         trace.matching_pair = matching_pair
-        pipeline = self._pipeline_for(plan)
-        result = pipeline.register(matching_pair)
+        branch = self._branches_by_name[plan.branch]
+        if branch.pipeline is None:
+            raise RuntimeError(f"registration branch {plan.branch!r} has no pipeline attached")
+        result = branch.pipeline.register(matching_pair)
         # A matching_only initial fit (e.g. tool_only) must see literally
         # only the selected tool. Once that geometric initialization exists,
         # the branch may be eligible for a follow-up bilateral refinement
@@ -571,11 +563,12 @@ class RuleBasedMaskRegistrationPipeline:
         else:
             refine_tool_initialization = initial_ok and "ilm" in plan.active_classes
         if refine_tool_initialization:
-            refiner = self.tool_only_refiner or self.base_pipeline.recipe.refiner
-            if isinstance(refiner, CorrespondencePointHomographyRefiner):
+            refiner = self.follow_up_refiner
+            if isinstance(refiner, (CorrespondencePointHomographyRefiner, SimilarityCorrespondenceHomographyRefiner)):
                 # The SAME correspondences that fit result.initial (via the
                 # tool-only pipeline's own homography_estimator), not the
-                # bilateral mask -- see CorrespondencePointHomographyRefiner.
+                # bilateral mask -- see CorrespondencePointHomographyRefiner /
+                # SimilarityCorrespondenceHomographyRefiner.
                 correspondences = result.filtered_correspondences or result.correspondences
                 refined = (
                     refiner.refine(result.initial, correspondences)
@@ -686,7 +679,7 @@ class RuleBasedMaskRegistrationPipeline:
                     tip_fixed[index] = 0
         active = tuple(pair.class_names.index(name) for name in plan.active_classes)
         tip_tool_names = tuple(name for name in plan.active_classes if name in TOOL_CLASSES)
-        tip_tool_name = tip_tool_names[0] if plan.use_tool_tip_crop and len(tip_tool_names) == 1 else None
+        tip_tool_name = tip_tool_names[0] if len(tip_tool_names) == 1 else None
         metadata = {
             **pair.metadata,
             "active_class_indices": active,
@@ -713,38 +706,6 @@ class RuleBasedMaskRegistrationPipeline:
             "matching_active_classes": tool_names,
             "refinement_active_classes": plan.active_classes,
         })
-
-    def _pipeline_for(self, plan: RegistrationPlan) -> MaskRegistrationPipeline:
-        recipe = self.base_pipeline.recipe
-        provider = copy(recipe.correspondence_provider)
-        if isinstance(provider, RoMaTestTimeAugmentationProvider):
-            crop_shape = self.tool_only_crop_shape if plan.matching_only else self.tool_guided_crop_shape
-            provider.fixed_cropper = (
-                FundusToolTipCropper(
-                    crop_shape, threshold=self.evidence_analyzer.threshold,
-                    must_contain_classes=plan.crop_must_contain,
-                )
-                if plan.use_tool_tip_crop else None
-            )
-        filters = recipe.correspondence_filters
-        if plan.matching_only:
-            # Do not trust background RoMa matches in a tool-only rescue. The
-            # endpoints must lie directly on the same selected tool mask.
-            filters = tuple(
-                stage for stage in filters
-                if not isinstance(stage, SemanticEndpointEvidenceFilter)
-            )
-            filters = (SemanticEndpointEvidenceFilter(
-                radius_px=0, threshold=self.evidence_analyzer.threshold,
-                require_same_class=True,
-            ), *filters)
-        adaptive_recipe = replace(
-            recipe, name=f"{recipe.name}__{plan.branch}",
-            mask_processor=PassThroughMaskPairProcessor(), correspondence_provider=provider,
-            correspondence_filters=filters,
-            refiner=NoRefinement() if plan.skip_refinement else recipe.refiner,
-        )
-        return MaskRegistrationPipeline(adaptive_recipe)
 
     def _failure(self, pair, reason, started, trace):
         return MaskRegistrationResult(

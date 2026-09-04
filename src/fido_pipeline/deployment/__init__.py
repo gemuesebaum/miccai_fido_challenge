@@ -10,7 +10,11 @@ from .integration import (
 )
 from .models import FidoPipelineResult, MaskPrediction
 from .pipeline import FidoRegistrationPipeline
-from .preprocessing import FundusPreprocessor, OCTProjectionPreprocessor
+from .pipeline_recipe import (
+    FidoPipelineRecipe, SegmenterSpec, default_fido_pipeline_recipe,
+    default_registration_branches,
+)
+from .preprocessing import FundusPreprocessor, OCTProjectionPreprocessor, PrecomputedOCTProjectionPreprocessor
 from .providers import (
     CompositeMaskProvider, MeanProbabilityMerger, PassthroughProbabilityPostprocessor,
     SemanticMaskProvider, ToolConsistencyProbabilityPostprocessor,
@@ -20,9 +24,12 @@ from .run_catalog import TrainingRunCatalog
 from .submission import FidoSubmissionPreparer, FourSpecialistSubmission, SpecialistRun
 
 __all__ = [
+    "FidoPipelineRecipe", "SegmenterSpec",
+    "default_fido_pipeline_recipe", "default_registration_branches",
     "FidoPipelineResult", "FidoRegistrationPipeline", "FundusPreprocessor",
     "CompositeMaskProvider", "MaskPrediction", "MaskProvider", "MeanProbabilityMerger", "ModalityPreprocessor",
-    "OCTProjectionPreprocessor", "ProbabilityMerger", "ProbabilityPostprocessor", "ProbabilityPredictor",
+    "OCTProjectionPreprocessor", "PrecomputedOCTProjectionPreprocessor",
+    "ProbabilityMerger", "ProbabilityPostprocessor", "ProbabilityPredictor",
     "PassthroughProbabilityPostprocessor", "ToolConsistencyProbabilityPostprocessor",
     "SemanticMaskProvider", "TorchSegmentationPredictor",
     "SubmissionBundleBuilder", "SubmissionPipelineFactory",

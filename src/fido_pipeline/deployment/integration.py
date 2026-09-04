@@ -23,6 +23,7 @@ from fido_pipeline.visualization import CorrespondenceVisualizer
 from .bundle import SubmissionBundleBuilder, resolve_checkpoint
 from .factory import SubmissionPipelineFactory
 from .models import FidoPipelineResult
+from .pipeline import FidoRegistrationPipeline
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +53,13 @@ class TrainedPipelineIntegrationTester:
         self,
         *,
         raw_root: str | Path,
+        # A fully pre-built pipeline (e.g. FidoPipelineRecipe.build_pipeline())
+        # -- when given, every run/architecture/checkpoint/postprocessing
+        # argument below is ignored entirely and this is used as-is. This is
+        # the recommended way to construct the tester when you want every
+        # pipeline step visible/editable in one recipe object rather than
+        # passed as separate keyword arguments here.
+        pipeline: FidoRegistrationPipeline | None = None,
         fundus_run: str | Path | None = None,
         oct_run: str | Path | None = None,
         fundus_vessel_run: str | Path | None = None,
@@ -129,66 +137,69 @@ class TrainedPipelineIntegrationTester:
             self.references = tuple(references[int(index)] for index in indices)
         else:
             self.references = references[: int(maximum_cases)]
-        configuration = {
-            "registration_recipe": recipe,
-            "postprocessing": postprocessing,
-            "keep_largest_component": keep_largest_component,
-            "oct_class_mapping": dict(oct_class_mapping or {
-                "label_3": "vessels", "label_12": "forceps",
-            }),
-        }
-        specialist_runs = (
-            fundus_vessel_run, fundus_tools_run, oct_vessel_run, oct_tools_run,
-        )
-        if any(value is not None for value in specialist_runs):
-            if not all(value is not None for value in specialist_runs):
-                raise ValueError("all four specialist run directories are required")
-            configuration["oct_class_mapping"] = dict(oct_class_mapping or {
-                "vessels": "vessels", "ilm": "ilm", "forceps": "forceps",
-                "endoilluminator": "endoilluminator", "cannula": "cannula",
-            })
-            builder = SubmissionBundleBuilder(configuration=configuration)
-            builder.add_fundus(
-                resolve_checkpoint(fundus_vessel_run, fundus_vessel_checkpoint),
-                architecture=fundus_vessel_architecture,
-            ).add_fundus(
-                resolve_checkpoint(fundus_tools_run, fundus_tools_checkpoint),
-                architecture=fundus_tools_architecture,
-            ).add_oct(
-                resolve_checkpoint(oct_vessel_run, oct_vessel_checkpoint),
-                architecture=oct_vessel_architecture,
-            ).add_oct(
-                resolve_checkpoint(oct_tools_run, oct_tools_checkpoint),
-                architecture=oct_tools_architecture,
-            )
-            bundle = builder.build()
+        oct_class_mapping = dict(oct_class_mapping or {
+            "vessels": "vessels", "ilm": "ilm", "forceps": "forceps",
+            "endoilluminator": "endoilluminator", "cannula": "cannula",
+        })
+        output_class_names = ("vessels", "ilm", "forceps", "endoilluminator", "cannula")
+        if pipeline is not None:
+            self.pipeline = pipeline
         else:
-            if fundus_run is None or oct_run is None:
-                raise ValueError(
-                    "provide fundus_run and oct_run, or all four specialist runs"
-                )
-            bundle = (
-                SubmissionBundleBuilder(configuration=configuration)
-                .add_fundus(
-                    resolve_checkpoint(fundus_run, fundus_checkpoint), architecture=fundus_architecture,
-                )
-                .add_oct(
-                    resolve_checkpoint(oct_run, oct_checkpoint), architecture=oct_architecture,
-                )
-                .build()
+            configuration = {
+                "registration_recipe": recipe,
+                "postprocessing": postprocessing,
+                "keep_largest_component": keep_largest_component,
+                "oct_class_mapping": dict(oct_class_mapping or {
+                    "label_3": "vessels", "label_12": "forceps",
+                }),
+            }
+            specialist_runs = (
+                fundus_vessel_run, fundus_tools_run, oct_vessel_run, oct_tools_run,
             )
-        self.pipeline = SubmissionPipelineFactory(
-            roma_repository=roma_repository, device=device,
-        ).from_bundle(bundle)
+            if any(value is not None for value in specialist_runs):
+                if not all(value is not None for value in specialist_runs):
+                    raise ValueError("all four specialist run directories are required")
+                configuration["oct_class_mapping"] = oct_class_mapping
+                builder = SubmissionBundleBuilder(configuration=configuration)
+                builder.add_fundus(
+                    resolve_checkpoint(fundus_vessel_run, fundus_vessel_checkpoint),
+                    architecture=fundus_vessel_architecture,
+                ).add_fundus(
+                    resolve_checkpoint(fundus_tools_run, fundus_tools_checkpoint),
+                    architecture=fundus_tools_architecture,
+                ).add_oct(
+                    resolve_checkpoint(oct_vessel_run, oct_vessel_checkpoint),
+                    architecture=oct_vessel_architecture,
+                ).add_oct(
+                    resolve_checkpoint(oct_tools_run, oct_tools_checkpoint),
+                    architecture=oct_tools_architecture,
+                )
+                bundle = builder.build()
+            else:
+                if fundus_run is None or oct_run is None:
+                    raise ValueError(
+                        "provide pipeline=, or fundus_run and oct_run, or all four specialist runs"
+                    )
+                bundle = (
+                    SubmissionBundleBuilder(configuration=configuration)
+                    .add_fundus(
+                        resolve_checkpoint(fundus_run, fundus_checkpoint), architecture=fundus_architecture,
+                    )
+                    .add_oct(
+                        resolve_checkpoint(oct_run, oct_checkpoint), architecture=oct_architecture,
+                    )
+                    .build()
+                )
+            self.pipeline = SubmissionPipelineFactory(
+                roma_repository=roma_repository, device=device,
+            ).from_bundle(bundle)
+            output_class_names = tuple(configuration.get("output_class_names", output_class_names))
         self.roma_repository = Path(roma_repository)
         self.device = device
         self.evaluator = FidoHomographyEvaluator(maximum_auc_threshold_px=20)
         self.run_ground_truth_registration = bool(run_ground_truth_registration)
-        self.oct_class_mapping = dict(configuration["oct_class_mapping"])
-        self.output_class_names = tuple(configuration.get(
-            "output_class_names",
-            ("vessels", "ilm", "forceps", "endoilluminator", "cannula"),
-        ))
+        self.oct_class_mapping = oct_class_mapping
+        self.output_class_names = output_class_names
 
     @property
     def case_ids(self) -> tuple[str, ...]:
