@@ -104,27 +104,44 @@ class Label7DonutILMExtractor:
         }
 
 
-class HomographyFilteredILMExtractor:
-    """Keep the label-derived ILM component supported by projected CF ILM."""
+class HomographyFilteredComponentExtractor:
+    """Keep native connected component(s) supported by a projected CF class.
 
-    def __init__(self, *, connectivity: int = 8, minimum_area: int = 1) -> None:
+    Generic: works for any candidate region plus any single projected CF
+    class mask -- ``component_label`` only names the class for diagnostics.
+    Originally written for ILM (label_2 minus label_1); also used to split
+    endoilluminator out of the native instrument region, since native OCT
+    labels give endoilluminator no ID of its own (see
+    ``NativeOCTSemanticMapper``) -- it silently shares the scenario's
+    declared tool label unless recovered this way.
+    """
+
+    def __init__(
+        self, *, component_label: str = "ilm", connectivity: int = 8, minimum_area: int = 1,
+        minimum_components: int = 1,
+    ) -> None:
+        self.component_label = str(component_label)
         self.connectivity = int(connectivity)
         self.minimum_area = int(minimum_area)
+        self.minimum_components = int(minimum_components)
         if self.connectivity not in (4, 8):
             raise ValueError("connectivity must be 4 or 8")
         if self.minimum_area < 1:
             raise ValueError("minimum_area must be positive")
+        if self.minimum_components < 1:
+            raise ValueError("minimum_components must be positive")
 
     def extract(
         self,
         candidate: np.ndarray,
-        projected_cf_ilm: np.ndarray,
+        projected_cf_mask: np.ndarray,
         valid: np.ndarray,
     ) -> tuple[np.ndarray, dict[str, float | str]]:
         import cv2
 
+        label = self.component_label
         candidate = np.asarray(candidate, dtype=bool) & np.asarray(valid, dtype=bool)
-        reference = np.asarray(projected_cf_ilm, dtype=bool) & np.asarray(valid, dtype=bool)
+        reference = np.asarray(projected_cf_mask, dtype=bool) & np.asarray(valid, dtype=bool)
         count, components, statistics, _ = cv2.connectedComponentsWithStats(
             candidate.astype(np.uint8), connectivity=self.connectivity,
         )
@@ -136,30 +153,52 @@ class HomographyFilteredILMExtractor:
             mask = components == component
             overlap = int((mask & reference).sum())
             records.append((component, overlap, area))
+        # A single coherent component is never split off, no matter how much
+        # a projected CF mask overlaps it -- with only one candidate, "most
+        # overlap" is satisfied by any nonzero overlap at all, so a small
+        # registration/projection error at the blob's edge would otherwise
+        # silently reassign the WHOLE component (e.g. all of forceps)
+        # instead of nothing. Requiring the region to already be genuinely
+        # disconnected (>=minimum_components) before ever attempting a split
+        # rules that out; the projected mask then only decides WHICH already
+        # existing component it is, never conjures a new boundary.
+        if len(records) < self.minimum_components:
+            return np.zeros_like(candidate), {
+                f"{label}_strategy": "cf_component_filter",
+                f"{label}_status": "too_few_disconnected_components",
+                f"{label}_candidate_components": str(len(records)),
+                f"{label}_overlapping_components": "0",
+                f"{label}_selected_component_area": 0.0,
+                f"{label}_selected_overlap_pixels": 0.0,
+            }
         supported = [record for record in records if record[1] > 0]
         if not supported:
             return np.zeros_like(candidate), {
-                "ilm_strategy": "label_2_and_not_label_1_cf_component_filter",
-                "ilm_status": "no_component_overlaps_projected_cf_ilm",
-                "candidate_components": str(len(records)),
-                "overlapping_components": "0",
-                "selected_component_area": 0.0,
-                "selected_overlap_pixels": 0.0,
+                f"{label}_strategy": "cf_component_filter",
+                f"{label}_status": f"no_component_overlaps_projected_cf_{label}",
+                f"{label}_candidate_components": str(len(records)),
+                f"{label}_overlapping_components": "0",
+                f"{label}_selected_component_area": 0.0,
+                f"{label}_selected_overlap_pixels": 0.0,
             }
         # Intersection count is intentionally used instead of Dice: the CF mask
-        # identifies which native component is semantic ILM, while its boundary
+        # identifies which native component is this class, while its boundary
         # is retained entirely from the native label-derived candidate.
         selected, overlap, area = max(supported, key=lambda item: (item[1], -item[2]))
         result = components == selected
         return result, {
-            "ilm_strategy": "label_2_and_not_label_1_cf_component_filter",
-            "ilm_status": "recovered",
-            "candidate_components": str(len(records)),
-            "overlapping_components": str(len(supported)),
-            "selected_component_area": float(area),
-            "selected_overlap_pixels": float(overlap),
-            "selected_component_cf_containment": float(overlap / area),
+            f"{label}_strategy": "cf_component_filter",
+            f"{label}_status": "recovered",
+            f"{label}_candidate_components": str(len(records)),
+            f"{label}_overlapping_components": str(len(supported)),
+            f"{label}_selected_component_area": float(area),
+            f"{label}_selected_overlap_pixels": float(overlap),
+            f"{label}_selected_component_cf_containment": float(overlap / area),
         }
+
+
+# Backward-compatible name -- this class was never actually ILM-specific.
+HomographyFilteredILMExtractor = HomographyFilteredComponentExtractor
 
 
 class NativeOCTSemanticMapper:
@@ -170,7 +209,7 @@ class NativeOCTSemanticMapper:
     per scenario because native component IDs are not globally semantic.
     """
 
-    CLASS_NAMES = ("vessels", "ilm", "forceps", "cannula")
+    CLASS_NAMES = ("vessels", "ilm", "forceps", "endoilluminator", "cannula")
     DEFAULT_SCENARIO_TO_TOOL = {
         "Scenario_01": "forceps",
         "Scenario_02": "cannula",
@@ -201,7 +240,8 @@ class NativeOCTSemanticMapper:
         scenario_to_tool: Mapping[str, str] | None = None,
         *,
         scenario_tool_labels: Mapping[str, tuple[int, ...]] | None = None,
-        ilm_extractor: HomographyFilteredILMExtractor | None = None,
+        ilm_extractor: HomographyFilteredComponentExtractor | None = None,
+        endoilluminator_extractor: HomographyFilteredComponentExtractor | None = None,
     ) -> None:
         self.scenario_to_tool = dict(self.DEFAULT_SCENARIO_TO_TOOL)
         if scenario_to_tool:
@@ -221,7 +261,23 @@ class NativeOCTSemanticMapper:
                 self._normalize_scenario(key): tuple(map(int, value))
                 for key, value in scenario_tool_labels.items()
             })
-        self.ilm_extractor = ilm_extractor or HomographyFilteredILMExtractor()
+        self.ilm_extractor = ilm_extractor or HomographyFilteredComponentExtractor(
+            component_label="ilm",
+        )
+        # Native OCT labels give endoilluminator no ID of its own -- when it
+        # appears, it shares whichever label the scenario's declared tool
+        # (forceps/cannula) uses. Recover it the same way ILM is recovered:
+        # a connected component of the (otherwise scenario-tool-assigned)
+        # instrument region, kept only where it is supported by the
+        # homography-projected CF endoilluminator mask.
+        # minimum_components=2 (unlike ILM's default of 1): only ever split
+        # the instrument region when it is ALREADY genuinely disconnected
+        # into >=2 separate native blobs. A single coherent tool component
+        # must never be reassigned wholesale just because a projection/
+        # registration error lets it graze the projected CF mask's edge.
+        self.endoilluminator_extractor = endoilluminator_extractor or HomographyFilteredComponentExtractor(
+            component_label="endoilluminator", minimum_components=2,
+        )
 
     def map(self, inspection: OCTClassInspection) -> OCTSemanticTarget:
         native = {
@@ -262,16 +318,33 @@ class NativeOCTSemanticMapper:
             projected_ilm_index = inspection.projected_class_names.index("ilm")
         except ValueError as error:
             raise ValueError("projected CF annotations do not contain an ILM class") from error
+        try:
+            projected_endo_index = inspection.projected_class_names.index("endoilluminator")
+        except ValueError as error:
+            raise ValueError(
+                "projected CF annotations do not contain an endoilluminator class"
+            ) from error
         ilm_candidate = label_2 & ~label_1
         ilm, ilm_diagnostics = self.ilm_extractor.extract(
             ilm_candidate,
             inspection.projected_masks[projected_ilm_index],
             inspection.projected_valid,
         )
+        # Native labels give endoilluminator no ID of its own -- it is
+        # otherwise silently folded into `instrument` under whichever tool
+        # class this scenario declares. Recover any endoilluminator-shaped
+        # component of `instrument` before the forceps/cannula split below,
+        # using the same homography-projected-CF-overlap strategy as ILM.
+        endoilluminator, endoilluminator_diagnostics = self.endoilluminator_extractor.extract(
+            instrument,
+            inspection.projected_masks[projected_endo_index],
+            inspection.projected_valid,
+        )
+        tool_component = instrument & ~endoilluminator
         vessels_original = native.get(3, np.zeros_like(label_2))
         vessels = vessels_original & ~instrument
-        forceps = instrument if tool_class == "forceps" else np.zeros_like(instrument)
-        cannula = instrument if tool_class == "cannula" else np.zeros_like(instrument)
+        forceps = tool_component if tool_class == "forceps" else np.zeros_like(tool_component)
+        cannula = tool_component if tool_class == "cannula" else np.zeros_like(tool_component)
         intersection = int((instrument & component_union).sum())
         denominator = int(instrument.sum() + component_union.sum())
         component_dice = (2 * intersection / denominator) if denominator else 1.0
@@ -282,7 +355,7 @@ class NativeOCTSemanticMapper:
             case_id=inspection.case_id,
             scenario=scenario,
             class_names=self.CLASS_NAMES,
-            masks=np.stack((vessels, ilm, forceps, cannula)),
+            masks=np.stack((vessels, ilm, forceps, endoilluminator, cannula)),
             tool_class=tool_class,
             diagnostics={
                 "tool_class": tool_class,
@@ -293,11 +366,14 @@ class NativeOCTSemanticMapper:
                 "derived_tool_vs_components_dice": float(component_dice),
                 "component_containment_in_derived_tool": float(component_containment),
                 "instrument_area_fraction": float(instrument.mean()),
+                "tool_component_area_fraction": float(tool_component.mean()),
                 "vessel_pixels_removed_by_tool": float(
                     (vessels_original & instrument).sum()
                 ),
                 "ilm_area_fraction": float(ilm.mean()),
+                "endoilluminator_area_fraction": float(endoilluminator.mean()),
                 **ilm_diagnostics,
+                **endoilluminator_diagnostics,
             },
         )
 
@@ -345,7 +421,7 @@ class OCTSemanticComparisonVisualizer:
             name: resize(mask, True).astype(bool)
             for name, mask in zip(semantic.class_names, semantic.masks, strict=True)
         }
-        figure, axes = plt.subplots(4, 3, figsize=figsize, squeeze=False)
+        figure, axes = plt.subplots(len(semantic.class_names), 3, figsize=figsize, squeeze=False)
         for row, name in enumerate(semantic.class_names):
             derived = native[name] & valid if threshold_valid else native[name]
             reference = projected[name] & valid

@@ -4,7 +4,7 @@
 is 4 ``SegmenterSpec``s (cf_vessel_ilm / cf_tools / oct_vessel_ilm /
 oct_tools), each naming a run + checkpoint + an optional threshold override.
 
-Registration is the 7-branch decision tree, and each branch is handed its
+Registration is the 10-branch decision tree, and each branch is handed its
 own, already-built ``MaskRegistrationPipeline`` -- there is no hidden
 per-call reconstruction and no string-keyed registry standing between you
 and the actual objects. Replace one branch's whole pipeline, or reach one
@@ -19,8 +19,12 @@ mask processor, one homography estimator/candidate selector/fallback
 policy) and constructing a distinct object only where a branch genuinely
 needs one (a differently-shaped ``FundusToolTipCropper`` and therefore a
 distinct correspondence provider; ``NoRefinement`` vs the shared Dice
-refiner). ``tool_only`` and ``generic_tool_fallback`` need identical
-matching behavior, so they are handed the exact same pipeline instance.
+refiner). ``tool_only``/``generic_tool_fallback`` need identical matching
+behavior, so they are handed the exact same pipeline instance;
+``multi_tool_paired``/``multi_tool_paired_vessel`` and
+``multi_tool_ambiguous``/``multi_tool_ambiguous_vessel`` each share the
+same correspondence provider within their pair (identical crop) but differ
+in refiner (``NoRefinement`` vs the shared Dice refiner).
 """
 
 from __future__ import annotations
@@ -33,7 +37,8 @@ from fido_pipeline.benchmarking import resolve_device
 from fido_pipeline.mask_registration import (
     ClassAwareDiceRefiner, FailureBranch, FinalDiceCandidateSelector, FundusToolTipCropper,
     GenericToolFallbackBranch, GeometricTestTimeAugmentation, MaskRegistrationPipeline,
-    MaskRegistrationRecipe, MultiToolFallbackBranch, NeverFallback, NoRefinement,
+    MaskRegistrationRecipe, MultiToolAmbiguousBranch, MultiToolAmbiguousVesselBranch,
+    MultiToolPairedBranch, MultiToolPairedVesselBranch, NeverFallback, NoRefinement,
     PassThroughMaskPairProcessor, RegistrationEvidenceAnalyzer, RoMaTestTimeAugmentationProvider,
     RuleBasedMaskRegistrationPipeline, SemanticColorRepresentation, SemanticEndpointEvidenceFilter,
     ToolGuidedVesselBranch, ToolIlmGuidedBranch, ToolOnlyBranch, TopFractionCorrespondenceFilter,
@@ -84,7 +89,10 @@ class FidoPipelineRecipe:
     # fallback policy, and candidate selector -- inspect or reassign any of
     # them directly. See ``default_registration_branches`` for which
     # objects are shared across branches vs distinct. ===
-    multi_tool_fallback: MultiToolFallbackBranch
+    multi_tool_paired_vessel: MultiToolPairedVesselBranch
+    multi_tool_paired: MultiToolPairedBranch
+    multi_tool_ambiguous_vessel: MultiToolAmbiguousVesselBranch
+    multi_tool_ambiguous: MultiToolAmbiguousBranch
     tool_guided_vessel: ToolGuidedVesselBranch
     vessel_primary: VesselPrimaryBranch
     tool_ilm_guided: ToolIlmGuidedBranch
@@ -134,9 +142,11 @@ class FidoPipelineRecipe:
         return factory.providers_from_bundle(builder.build())
 
     def build_registration_pipeline(self) -> RuleBasedMaskRegistrationPipeline:
-        """Wire the 7 branches (in their fixed precedence) into the decision tree."""
+        """Wire the 10 branches (in their fixed precedence) into the decision tree."""
         branches = (
-            self.multi_tool_fallback, self.tool_guided_vessel, self.vessel_primary,
+            self.multi_tool_paired_vessel, self.multi_tool_paired,
+            self.multi_tool_ambiguous_vessel, self.multi_tool_ambiguous,
+            self.tool_guided_vessel, self.vessel_primary,
             self.tool_ilm_guided, self.tool_only, self.generic_tool_fallback, self.failure,
         )
         return RuleBasedMaskRegistrationPipeline(
@@ -159,20 +169,23 @@ class FidoPipelineRecipe:
 def default_registration_branches(
     *, roma_repository: str | Path, device: str = "auto",
 ) -> tuple[
-    MultiToolFallbackBranch, ToolGuidedVesselBranch, VesselPrimaryBranch,
+    MultiToolPairedVesselBranch, MultiToolPairedBranch,
+    MultiToolAmbiguousVesselBranch, MultiToolAmbiguousBranch,
+    ToolGuidedVesselBranch, VesselPrimaryBranch,
     ToolIlmGuidedBranch, ToolOnlyBranch, GenericToolFallbackBranch,
 ]:
-    """Build the tuned decision tree's 6 non-failure branches.
+    """Build the tuned decision tree's 9 non-failure branches.
 
     Shares one loaded RoMa v2 model, one representation/augmentation pair,
     one homography estimator/candidate selector/fallback policy/mask
     processor, and one Dice refiner across every branch that can use them
     unmodified. Builds a distinct ``FundusToolTipCropper`` (and therefore a
     distinct ``RoMaTestTimeAugmentationProvider``) only where the crop
-    genuinely differs: none (multi_tool_fallback/vessel_primary), 512x512
-    (tool_guided_vessel), 512x512 grown to contain ILM (tool_ilm_guided), or
-    256x256 (tool_only/generic_tool_fallback -- which, being otherwise
-    identical, share one pipeline instance outright).
+    genuinely differs: none (multi_tool_ambiguous*/vessel_primary), 512x512
+    (tool_guided_vessel), 512x512 grown to contain ILM (tool_ilm_guided),
+    512x512 anchored on a resolved forceps/cannula pair
+    (multi_tool_paired*), or 256x256 (tool_only/generic_tool_fallback --
+    which, being otherwise identical, share one pipeline instance outright).
     """
     resolved_device = resolve_device(device)
 
@@ -219,6 +232,10 @@ def default_registration_branches(
         (512, 512), threshold=0.5, must_contain_classes=("ilm",), contain_margin_px=24,
     )
     tool_only_cropper = FundusToolTipCropper((256, 256), threshold=0.5)
+    # multi_tool_paired*: >=2 tool components overall, but a forceps/cannula
+    # pair is still resolvable 1:1 -- crop on that pair anyway (see
+    # RegistrationBranch.tip_class / _paired_tool_class in adaptive.py).
+    multi_tool_paired_cropper = FundusToolTipCropper((512, 512), threshold=0.5)
 
     def provider(cropper: FundusToolTipCropper | None) -> RoMaTestTimeAugmentationProvider:
         return RoMaTestTimeAugmentationProvider(
@@ -241,6 +258,7 @@ def default_registration_branches(
 
     uncropped_provider = provider(None)
     tight_provider = provider(tool_only_cropper)
+    paired_provider = provider(multi_tool_paired_cropper)
     tool_only_pipeline = pipeline(
         "tool_only", correspondence_provider=tight_provider,
         correspondence_filters=strict_filters, refiner=no_refinement,
@@ -248,8 +266,20 @@ def default_registration_branches(
     )
 
     return (
-        MultiToolFallbackBranch(pipeline(
-            "multi_tool_fallback", correspondence_provider=uncropped_provider,
+        MultiToolPairedVesselBranch(pipeline(
+            "multi_tool_paired_vessel", correspondence_provider=paired_provider,
+            correspondence_filters=standard_filters, refiner=dice_refiner,
+        )),
+        MultiToolPairedBranch(pipeline(
+            "multi_tool_paired", correspondence_provider=paired_provider,
+            correspondence_filters=standard_filters, refiner=no_refinement,
+        )),
+        MultiToolAmbiguousVesselBranch(pipeline(
+            "multi_tool_ambiguous_vessel", correspondence_provider=uncropped_provider,
+            correspondence_filters=standard_filters, refiner=dice_refiner,
+        )),
+        MultiToolAmbiguousBranch(pipeline(
+            "multi_tool_ambiguous", correspondence_provider=uncropped_provider,
             correspondence_filters=standard_filters, refiner=no_refinement,
         )),
         ToolGuidedVesselBranch(pipeline(
@@ -285,13 +315,18 @@ def default_fido_pipeline_recipe(
     """
     branches = default_registration_branches(roma_repository=roma_repository, device=device)
     (
-        multi_tool_fallback, tool_guided_vessel, vessel_primary,
+        multi_tool_paired_vessel, multi_tool_paired,
+        multi_tool_ambiguous_vessel, multi_tool_ambiguous,
+        tool_guided_vessel, vessel_primary,
         tool_ilm_guided, tool_only, generic_tool_fallback,
     ) = branches
     return FidoPipelineRecipe(
         name=name, cf_vessel_ilm=cf_vessel_ilm, cf_tools=cf_tools,
         oct_vessel_ilm=oct_vessel_ilm, oct_tools=oct_tools,
-        multi_tool_fallback=multi_tool_fallback, tool_guided_vessel=tool_guided_vessel,
+        multi_tool_paired_vessel=multi_tool_paired_vessel, multi_tool_paired=multi_tool_paired,
+        multi_tool_ambiguous_vessel=multi_tool_ambiguous_vessel,
+        multi_tool_ambiguous=multi_tool_ambiguous,
+        tool_guided_vessel=tool_guided_vessel,
         vessel_primary=vessel_primary, tool_ilm_guided=tool_ilm_guided,
         tool_only=tool_only, generic_tool_fallback=generic_tool_fallback,
         # tool_only/generic_tool_fallback already fit their final answer

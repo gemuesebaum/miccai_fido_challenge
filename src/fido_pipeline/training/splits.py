@@ -103,3 +103,40 @@ def hybrid_scenario_train_validation_test_split(
     if not train_indices or not validation_indices:
         raise ValueError("hybrid split produced an empty training or validation set")
     return sorted(train_indices), sorted(validation_indices), sorted(test_indices)
+
+
+def fraction_train_validation_split(
+    case_ids: tuple[str, ...] | list[str], *,
+    validation_fraction: float = .1, seed: int = 0,
+) -> tuple[list[int], list[int]]:
+    """Carve a validation fraction out of every scenario; none is held out entirely.
+
+    For a final production model there is no research value in reserving a
+    whole scenario as an unseen test set -- every scenario is used for
+    training, and only a per-scenario validation slice is set aside for
+    checkpoint selection and threshold calibration.
+    """
+    if not 0 < validation_fraction < 1:
+        raise ValueError("validation_fraction must be in (0, 1)")
+    by_scenario: dict[str, list[int]] = {}
+    for index, case_id in enumerate(case_ids):
+        try:
+            scenario, _ = case_id.rsplit("_", 1)
+        except ValueError as error:
+            raise ValueError(f"case ID has no scenario/frame boundary: {case_id}") from error
+        by_scenario.setdefault(scenario.casefold(), []).append(index)
+    generator = np.random.default_rng(seed)
+    train_indices: list[int] = []
+    validation_indices: list[int] = []
+    for scenario in sorted(by_scenario):
+        indices = np.asarray(by_scenario[scenario], dtype=np.int64)
+        generator.shuffle(indices)
+        validation_count = min(
+            len(indices) - 1,
+            max(1, int(round(validation_fraction * len(indices)))),
+        )
+        validation_indices.extend(indices[:validation_count].tolist())
+        train_indices.extend(indices[validation_count:].tolist())
+    if not train_indices or not validation_indices:
+        raise ValueError("fraction split produced an empty training or validation set")
+    return sorted(train_indices), sorted(validation_indices)

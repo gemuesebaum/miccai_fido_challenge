@@ -1,7 +1,8 @@
 import numpy as np
 
 from fido_pipeline.mask_registration import (
-    FailureBranch, GenericToolFallbackBranch, MaskPair, MultiToolFallbackBranch,
+    FailureBranch, GenericToolFallbackBranch, MaskPair, MultiToolAmbiguousBranch,
+    MultiToolAmbiguousVesselBranch, MultiToolPairedBranch, MultiToolPairedVesselBranch,
     RegistrationEvidenceAnalyzer, RegistrationPlan, RuleBasedMaskRegistrationPipeline,
     ToolGuidedVesselBranch, ToolIlmGuidedBranch, ToolOnlyBranch, VesselFirstRegistrationPolicy,
     VesselPrimaryBranch,
@@ -15,7 +16,9 @@ def policy():
     # These tests only exercise choose()/plan(), never register(), so bare
     # branches (pipeline=None) are enough -- no RoMa model needs loading.
     return VesselFirstRegistrationPolicy((
-        MultiToolFallbackBranch(), ToolGuidedVesselBranch(), VesselPrimaryBranch(),
+        MultiToolPairedVesselBranch(), MultiToolPairedBranch(),
+        MultiToolAmbiguousVesselBranch(), MultiToolAmbiguousBranch(),
+        ToolGuidedVesselBranch(), VesselPrimaryBranch(),
         ToolIlmGuidedBranch(), ToolOnlyBranch(), GenericToolFallbackBranch(), FailureBranch(),
     ))
 
@@ -52,14 +55,50 @@ def test_unique_shared_tool_guides_vessel_and_keeps_bilateral_ilm():
     assert plan.active_classes == ("vessels", "ilm", "forceps")
 
 
-def test_ambiguous_tools_fall_back_to_multi_tool_match_with_all_bilateral_classes():
+def test_ambiguous_tools_with_adequate_vessels_still_refine():
+    # 2 fixed forceps blobs -> no resolvable forceps/cannula 1:1 pairing;
+    # vessels default to adequate here, so this must route to the
+    # *_vessel ambiguous branch (still refined), not the bare fallback.
     evidence = analyzer().analyze(pair(
         fixed_tools=("forceps", "forceps"), moving_tools=("forceps",),
     ))
     plan = policy().choose(evidence)
     assert len(evidence.fixed_tools) > 1
-    assert plan.branch == "multi_tool_fallback"
+    assert evidence.vessels_adequate
+    assert plan.branch == "multi_tool_ambiguous_vessel"
     assert plan.active_classes == ("vessels", "ilm", "forceps")
+
+
+def test_ambiguous_tools_without_vessels_get_no_refinement_fallback():
+    evidence = analyzer().analyze(pair(
+        vessels=False, ilm_both=False,
+        fixed_tools=("forceps", "forceps"), moving_tools=("forceps",),
+    ))
+    plan = policy().choose(evidence)
+    assert plan.branch == "multi_tool_ambiguous"
+    assert plan.active_classes == ("forceps",)
+
+
+def test_multi_tool_paired_forceps_ignores_extra_endoilluminator_blob():
+    # 2 blobs on each side overall (ambiguous by the >1 rule), but exactly
+    # one forceps in each -- endoilluminator must not spoil that pairing.
+    evidence = analyzer().analyze(pair(
+        fixed_tools=("forceps", "endoilluminator"), moving_tools=("forceps", "endoilluminator"),
+    ))
+    plan = policy().choose(evidence)
+    assert len(evidence.fixed_tools) > 1
+    assert evidence.vessels_adequate
+    assert plan.branch == "multi_tool_paired_vessel"
+    assert "forceps" in plan.active_classes
+
+
+def test_multi_tool_paired_without_vessels_skips_refinement():
+    evidence = analyzer().analyze(pair(
+        vessels=False, ilm_both=False,
+        fixed_tools=("forceps", "endoilluminator"), moving_tools=("forceps", "endoilluminator"),
+    ))
+    plan = policy().choose(evidence)
+    assert plan.branch == "multi_tool_paired"
 
 
 def test_same_class_fragments_are_one_semantic_tool_identity():

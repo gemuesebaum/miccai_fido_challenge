@@ -17,7 +17,8 @@ from fido_pipeline.training import (
     MONAIOCTAugmentedDataset,
     OCTAugmentationConfiguration, OCTSegmentationDataset,
     OCTSegmentationAugmentation, SegmentationTrainer,
-    TrainerConfiguration, SHARED_GEOMETRY, grouped_scenario_split,
+    TrainerConfiguration, SHARED_GEOMETRY, fraction_train_validation_split,
+    grouped_scenario_split,
     grouped_scenario_train_validation_test_split,
     hybrid_scenario_train_validation_test_split,
     presence_balanced_sampler, TargetSubsetDataset,
@@ -86,7 +87,7 @@ def main() -> None:
     parser.add_argument("--uniform-sampling", action="store_true")
     parser.add_argument("--maximum-sampling-weight", type=float, default=5.0)
     parser.add_argument("--vessel-cldice-weight", type=float, default=0.1)
-    parser.add_argument("--split-mode", choices=("scenario", "hybrid"), default="scenario")
+    parser.add_argument("--split-mode", choices=("scenario", "hybrid", "fraction"), default="scenario")
     parser.add_argument("--validation-fraction", type=float, default=.15)
     parser.add_argument(
         "--loss-profile",
@@ -194,6 +195,11 @@ def main() -> None:
     if args.train_all:
         train_indices = list(range(len(dataset)))
         valid_indices, test_indices = [], []
+    elif args.split_mode == "fraction":
+        train_indices, valid_indices = fraction_train_validation_split(
+            dataset.case_ids, validation_fraction=args.validation_fraction, seed=args.seed,
+        )
+        test_indices = []
     elif args.test_scenarios:
         train_indices, valid_indices, test_indices = (
             hybrid_scenario_train_validation_test_split(

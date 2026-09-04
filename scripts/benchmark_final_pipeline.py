@@ -35,7 +35,8 @@ from fido_pipeline.registration import OpenCVHomographyEstimator, SimilarityHomo
 from fido_pipeline.mask_registration import (
     ClassAwareDiceRefiner, FailureBranch, FinalDiceCandidateSelector, FundusToolTipCropper,
     GenericToolFallbackBranch, GeometricTestTimeAugmentation, MaskRegistrationPipeline,
-    MaskRegistrationRecipe, MultiToolFallbackBranch, NeverFallback, NoRefinement,
+    MaskRegistrationRecipe, MultiToolAmbiguousBranch, MultiToolAmbiguousVesselBranch,
+    MultiToolPairedBranch, MultiToolPairedVesselBranch, NeverFallback, NoRefinement,
     PassThroughMaskPairProcessor, RegistrationEvidenceAnalyzer, RoMaTestTimeAugmentationProvider,
     SemanticColorRepresentation, SemanticEndpointEvidenceFilter, ToolGuidedVesselBranch,
     ToolIlmGuidedBranch, ToolOnlyBranch, TopFractionCorrespondenceFilter, VesselPrimaryBranch,
@@ -185,6 +186,7 @@ def build_recipe(*, train_root: Path, roma_repository: Path, device: str) -> Fid
         must_contain_classes=("ilm",), contain_margin_px=CROP_CONTAIN_MARGIN_PX,
     )
     tool_only_cropper = FundusToolTipCropper(TOOL_ONLY_CROP_SHAPE, threshold=MASK_THRESHOLD)
+    multi_tool_paired_cropper = FundusToolTipCropper(TOOL_GUIDED_CROP_SHAPE, threshold=MASK_THRESHOLD)
 
     def provider(cropper):
         return RoMaTestTimeAugmentationProvider(
@@ -203,14 +205,27 @@ def build_recipe(*, train_root: Path, roma_repository: Path, device: str) -> Fid
 
     uncropped_provider = provider(None)
     tight_provider = provider(tool_only_cropper)
+    paired_provider = provider(multi_tool_paired_cropper)
     tool_only_pipeline = branch_pipeline(
         "tool_only", correspondence_provider=tight_provider,
         correspondence_filters=strict_filters, refiner=no_refinement,
         estimator=tool_only_homography_estimator,
     )
 
-    multi_tool_fallback = MultiToolFallbackBranch(branch_pipeline(
-        "multi_tool_fallback", correspondence_provider=uncropped_provider,
+    multi_tool_paired_vessel = MultiToolPairedVesselBranch(branch_pipeline(
+        "multi_tool_paired_vessel", correspondence_provider=paired_provider,
+        correspondence_filters=standard_filters, refiner=dice_refiner,
+    ))
+    multi_tool_paired = MultiToolPairedBranch(branch_pipeline(
+        "multi_tool_paired", correspondence_provider=paired_provider,
+        correspondence_filters=standard_filters, refiner=no_refinement,
+    ))
+    multi_tool_ambiguous_vessel = MultiToolAmbiguousVesselBranch(branch_pipeline(
+        "multi_tool_ambiguous_vessel", correspondence_provider=uncropped_provider,
+        correspondence_filters=standard_filters, refiner=dice_refiner,
+    ))
+    multi_tool_ambiguous = MultiToolAmbiguousBranch(branch_pipeline(
+        "multi_tool_ambiguous", correspondence_provider=uncropped_provider,
         correspondence_filters=standard_filters, refiner=no_refinement,
     ))
     tool_guided_vessel = ToolGuidedVesselBranch(branch_pipeline(
@@ -234,7 +249,10 @@ def build_recipe(*, train_root: Path, roma_repository: Path, device: str) -> Fid
         cf_tools=SegmenterSpec(run=train_root / "background_softmax_01__cf_tools_no_ilm_convnext"),
         oct_vessel_ilm=SegmenterSpec(run=train_root / "hierarchy_redesign_01__oct_vessel_ilm_convnext"),
         oct_tools=SegmenterSpec(run=train_root / "hierarchy_redesign_01__oct_tools_no_ilm_convnext_square512"),
-        multi_tool_fallback=multi_tool_fallback, tool_guided_vessel=tool_guided_vessel,
+        multi_tool_paired_vessel=multi_tool_paired_vessel, multi_tool_paired=multi_tool_paired,
+        multi_tool_ambiguous_vessel=multi_tool_ambiguous_vessel,
+        multi_tool_ambiguous=multi_tool_ambiguous,
+        tool_guided_vessel=tool_guided_vessel,
         vessel_primary=vessel_primary, tool_ilm_guided=tool_ilm_guided,
         tool_only=tool_only, generic_tool_fallback=generic_tool_fallback,
         postprocessing="object_consistency", keep_largest_component=False,

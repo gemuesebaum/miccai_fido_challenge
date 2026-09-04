@@ -14,7 +14,8 @@ from torch.utils.data import DataLoader, Subset
 from fido_pipeline.training import (
     ExclusiveClassSegmentationLoss, InMemoryNativeFundusDataset, MONAIFundusPatchDataset,
     MultilabelSegmentationLoss, SegmentationTrainer, TrainerConfiguration,
-    TargetSubsetDataset, grouped_scenario_train_validation_test_split,
+    TargetSubsetDataset, fraction_train_validation_split,
+    grouped_scenario_train_validation_test_split,
     hybrid_scenario_train_validation_test_split,
     SHARED_GEOMETRY,
 )
@@ -74,7 +75,7 @@ def main() -> None:
         choices=("all", "tools", "vessels", "tools_no_ilm", "vessel_ilm"),
         default="all",
     )
-    parser.add_argument("--split-mode", choices=("scenario", "hybrid"), default="scenario")
+    parser.add_argument("--split-mode", choices=("scenario", "hybrid", "fraction"), default="scenario")
     parser.add_argument("--validation-fraction", type=float, default=.15)
     parser.add_argument(
         "--loss-profile",
@@ -197,6 +198,11 @@ def main() -> None:
     if args.train_all:
         train_indices = list(range(len(dataset)))
         validation_indices, test_indices = [], []
+    elif args.split_mode == "fraction":
+        train_indices, validation_indices = fraction_train_validation_split(
+            dataset.case_ids, validation_fraction=args.validation_fraction, seed=args.seed,
+        )
+        test_indices = []
     else:
         if not args.validation_scenarios or not args.test_scenarios:
             parser.error("validation and test scenarios are required unless --train-all is used")

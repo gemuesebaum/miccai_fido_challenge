@@ -1,6 +1,7 @@
 from .augmentation import GeometricTestTimeAugmentation, NoAugmentation
 from .adaptive import (
-    FailureBranch, GenericToolFallbackBranch, MultiToolFallbackBranch,
+    FailureBranch, GenericToolFallbackBranch, MultiToolAmbiguousBranch,
+    MultiToolAmbiguousVesselBranch, MultiToolPairedBranch, MultiToolPairedVesselBranch,
     RegistrationBranch, RegistrationEvidence, RegistrationEvidenceAnalyzer, RegistrationPlan,
     RegistrationTrace, RegistrationTraceVisualizer,
     RuleBasedMaskRegistrationPipeline, ToolBlob, ToolGuidedVesselBranch, ToolIlmGuidedBranch,
@@ -28,7 +29,7 @@ from .preprocessing import (
     PassThroughMaskPairProcessor, SelectClassesProcessor,
 )
 from .recipe import MaskRegistrationRecipe
-from .refinement import ClassAwareDiceRefiner, NoRefinement, SimilarityDiceRefiner
+from .refinement import ClassAwareDiceRefiner, NoRefinement, SimilarityDiceRefiner, SimilarityPSORefiner
 from .representation import BinaryUnionRepresentation, SemanticColorRepresentation
 
 __all__ = [name for name in globals() if not name.startswith("_")]

@@ -17,6 +17,7 @@ from .losses import ExclusiveClassSegmentationLoss, MultilabelSegmentationLoss
 from .tool_consistency import ToolConsistencyDiagnostics, ToolObjectConsistencyPostprocessor
 from .segmentation_inference import SegmentationInferenceEngine, SegmentationPrediction
 from .augmentation_analysis import TrainingAugmentationAnalyzer
+from .class_frequency_analysis import ClassFrequencyAnalyzer, load_frequency_rows
 from .inference import OCTSegmentationInferenceEngine, OCTSegmentationInferenceResult
 from .monitoring import TrainingRunMonitor
 from .run_analysis import FundusTrainingRunAnalyzer
@@ -36,7 +37,8 @@ from .oct_semantic_mapping import (
     OCTSemanticMappingConfiguration, OCTSemanticMappingEstimator,
 )
 from .oct_native_semantics import (
-    HomographyFilteredILMExtractor, Label7DonutILMExtractor, NativeOCTSemanticMapper,
+    HomographyFilteredComponentExtractor, HomographyFilteredILMExtractor,
+    Label7DonutILMExtractor, NativeOCTSemanticMapper,
     OCTSemanticComparisonVisualizer, OCTSemanticTarget,
 )
 from .fundus_visible_vessels import (
@@ -46,7 +48,8 @@ from .fundus_visible_vessels import (
 from .semantic_mask_cache import SemanticMaskCache, SemanticMaskCacheData
 from .sampling import presence_balanced_sampler
 from .splits import (
-    grouped_scenario_split, grouped_scenario_train_validation_test_split,
+    fraction_train_validation_split, grouped_scenario_split,
+    grouped_scenario_train_validation_test_split,
     hybrid_scenario_train_validation_test_split,
 )
 from .targets import OCTTarget, OCTTargetGenerator, OCTTargetStore
@@ -66,6 +69,7 @@ __all__ = [
     "ToolObjectConsistencyPostprocessor",
     "SegmentationInferenceEngine", "SegmentationPrediction",
     "TrainingAugmentationAnalyzer",
+    "ClassFrequencyAnalyzer", "load_frequency_rows",
     "OCTAugmentationConfiguration", "OCTSegmentationAugmentation", "apply_projection_mode",
     "RawMicroscopeAnnotation", "RawMicroscopeAnnotationReader",
     "OCTSegmentationDataset", "OCTTargetVisualizer",
@@ -81,12 +85,13 @@ __all__ = [
     "OCTSemanticMappingConfiguration", "OCTSemanticMappingEstimator",
     "NativeOCTSemanticMapper", "OCTSemanticComparisonVisualizer", "OCTSemanticTarget",
     "Label7DonutILMExtractor",
-    "HomographyFilteredILMExtractor",
+    "HomographyFilteredILMExtractor", "HomographyFilteredComponentExtractor",
     "FundusVisibleVesselInspection", "FundusVisibleVesselInspector",
     "FundusVisibleVesselVisualizer",
     "SemanticMaskCache", "SemanticMaskCacheData",
     "OCTSegmentationInferenceEngine",
     "OCTSegmentationInferenceResult", "grouped_scenario_split",
+    "fraction_train_validation_split",
     "grouped_scenario_train_validation_test_split",
     "hybrid_scenario_train_validation_test_split",
 ]

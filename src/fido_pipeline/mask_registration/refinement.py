@@ -9,6 +9,7 @@ import numpy as np
 
 from fido_pipeline.registration import (
     ClassAwareDiceHomographyRefiner, RegistrationResult, SimilarityDiceHomographyRefiner,
+    SimilarityPSOBounds, SimilarityPSOHomographyRefiner,
 )
 
 from .baseclass import MaskHomographyRefiner
@@ -106,6 +107,72 @@ class SimilarityDiceRefiner(MaskHomographyRefiner):
         indices = pair.active_class_indices
         weights = tuple(self.class_weights.get(pair.class_names[index], 1.0) for index in indices)
         refiner = SimilarityDiceHomographyRefiner(
+            class_indices=indices, class_weights=weights, **self.settings
+        )
+        result = refiner.refine(initial, pair.fixed, moving)
+        result.method = f"{initial.method}_then_{result.method}"
+        result.diagnostics["active_class_names"] = tuple(pair.class_names[index] for index in indices)
+        return result
+
+
+class SimilarityPSORefiner(MaskHomographyRefiner):
+    """Mask-Dice refinement over a similarity transform via GPU-parallel PSO
+    rather than gradient descent -- see ``SimilarityPSOHomographyRefiner``.
+
+    Use in place of ``SimilarityDiceRefiner`` when the initial fit's error
+    can span a wide, non-convex range (e.g. a discrete rotation-flip
+    ambiguity) that Adam can't reliably escape; use ``SimilarityDiceRefiner``
+    instead for local polish of an already-close initial fit, since PSO with
+    a wide swarm is far more expensive per call.
+    """
+
+    def __init__(
+        self,
+        *,
+        bounds: SimilarityPSOBounds,
+        moving_shape: tuple[int, int] = (512, 512),
+        class_weights: Mapping[str, float] | None = None,
+        swarm_size: int = 512,
+        max_iters: int = 150,
+        n_swarms: int = 1,
+        c1: float = 1.5,
+        c2: float = 1.5,
+        inertia: float = 0.6,
+        velocity_clamp_fraction: float | None = 0.5,
+        optimization_shape: tuple[int, int] = (256, 256),
+        device: str | None = None,
+        early_stopping: bool = True,
+        early_stopping_patience: int = 25,
+        random_seed: int | None = None,
+        verbose: bool = False,
+    ) -> None:
+        self.moving_shape = moving_shape
+        self.class_weights = dict(class_weights or {})
+        self.settings = dict(
+            bounds=bounds,
+            swarm_size=swarm_size,
+            max_iters=max_iters,
+            n_swarms=n_swarms,
+            c1=c1,
+            c2=c2,
+            inertia=inertia,
+            velocity_clamp_fraction=velocity_clamp_fraction,
+            optimization_shape=optimization_shape,
+            device=device,
+            early_stopping=early_stopping,
+            early_stopping_patience=early_stopping_patience,
+            random_seed=random_seed,
+            verbose=verbose,
+        )
+
+    def refine(self, pair: MaskPair, initial: RegistrationResult) -> RegistrationResult:
+        moving = np.stack([
+            cv2.resize(channel, self.moving_shape[::-1], interpolation=cv2.INTER_LINEAR)
+            for channel in pair.moving
+        ])
+        indices = pair.active_class_indices
+        weights = tuple(self.class_weights.get(pair.class_names[index], 1.0) for index in indices)
+        refiner = SimilarityPSOHomographyRefiner(
             class_indices=indices, class_weights=weights, **self.settings
         )
         result = refiner.refine(initial, pair.fixed, moving)

@@ -5,6 +5,9 @@ from .models import BenchmarkCase, segmented_benchmark_case
 from .pipeline_runner import ChallengePipelineBenchmarkRunner
 from .recorder import JsonlBenchmarkRecorder, json_safe
 from .recipes import RecipeRegistry, RecipeSpecification, resolve_device
+from .refinement_and_pso_analysis import (
+    PSORangeAnalyzer, RefinementEffectAnalyzer, decompose_homography_delta, paired_case_comparison,
+)
 from .runner import RecipeBenchmarkRunner, environment_metadata
 from .sampling import BenchmarkSubset, CaseIdSubset, select_benchmark_subset, select_case_ids
 
@@ -14,4 +17,5 @@ __all__ = [
     "RecipeSpecification", "environment_metadata", "json_safe", "load_records",
     "resolve_device", "segmented_benchmark_case", "select_benchmark_subset", "select_case_ids",
     "ChallengePipelineBenchmarkRunner",
+    "PSORangeAnalyzer", "RefinementEffectAnalyzer", "decompose_homography_delta", "paired_case_comparison",
 ]

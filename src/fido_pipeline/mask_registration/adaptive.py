@@ -66,6 +66,14 @@ class RegistrationPlan:
     # separate follow-up bilateral refinement pass (refine_tool_only/
     # follow_up_refiner) after a successful initial fit.
     supports_followup_refinement: bool = False
+    # Forces the tip-crop (if this branch's pipeline has one) to center on
+    # this specific tool class, regardless of how many tool classes are
+    # simultaneously active -- e.g. a resolved forceps/cannula pairing that
+    # should anchor the crop even though a separate, unresolved tool blob
+    # elsewhere keeps the overall scene multi-tool. None (default): infer
+    # from active_classes as before (only when exactly one tool class is
+    # active at all).
+    explicit_tip_class: str | None = None
 
 
 class RegistrationBranch(ABC):
@@ -110,6 +118,12 @@ class RegistrationBranch(ABC):
     def active_classes(self, evidence: "RegistrationEvidence") -> tuple[str, ...]:
         """Which semantic classes are matched for this scenario."""
 
+    def tip_class(self, evidence: "RegistrationEvidence") -> str | None:
+        """Override to force the tip crop to center on a specific resolved
+        tool class regardless of how many tool classes are simultaneously
+        active. None (default): let _strategy_pair infer it the usual way."""
+        return None
+
     def plan(self, evidence: "RegistrationEvidence") -> RegistrationPlan:
         return RegistrationPlan(
             branch=self.name,
@@ -118,32 +132,136 @@ class RegistrationBranch(ABC):
             reason=self.reason(evidence),
             matching_only=self.matching_only,
             supports_followup_refinement=self.supports_followup_refinement,
+            explicit_tip_class=self.tip_class(evidence),
         )
 
 
-class MultiToolFallbackBranch(RegistrationBranch):
-    """>=2 tool components discovered in either image.
+def _paired_tool_class(evidence: "RegistrationEvidence") -> str | None:
+    """Resolve a 1:1 forceps/cannula pairing across both images, ignoring
+    endoilluminator and ignoring how many OTHER tool blobs exist overall --
+    a distinct, narrower question from evidence.exact_tool_class (which
+    considers every TOOL_CLASSES member and requires the whole scene to be
+    unambiguous). A scene can have >=2 tool components overall (multi-tool
+    ambiguity by the stricter definition) while still having exactly one
+    forceps and one cannula that clearly pair up."""
+    fixed = tuple(blob for blob in evidence.fixed_tools if blob.class_name in ("forceps", "cannula"))
+    moving = tuple(blob for blob in evidence.moving_tools if blob.class_name in ("forceps", "cannula"))
+    if len(fixed) == 1 and len(moving) == 1 and fixed[0].class_name == moving[0].class_name:
+        return fixed[0].class_name
+    return None
 
-    Identity is genuinely ambiguous (which component is "the" shared tool?),
-    so rather than guess a crop or an identity, this matches every
-    bilaterally-present class -- vessels and/or ILM and/or every bilateral
-    tool class at once. Its own pipeline carries no crop and a
-    ``NoRefinement`` refiner: a safe, unopinionated fallback. Checked first,
-    independent of vessel adequacy, since ambiguous tool evidence is risky
-    regardless of what else is present.
+
+class MultiToolPairedVesselBranch(RegistrationBranch):
+    """>=2 tool components discovered overall, but a forceps/cannula pair is
+    still resolvable 1:1 across both images, AND bilateral vessels are
+    adequate.
+
+    Overall tool identity stays ambiguous (there IS a second, unresolved
+    blob somewhere), but the forceps/cannula pairing alone is clean enough
+    to anchor a tip crop on, and reliable vessel evidence is worth
+    refining against regardless of that other ambiguity.
     """
 
-    name = "multi_tool_fallback"
+    name = "multi_tool_paired_vessel"
 
     def matches(self, evidence: "RegistrationEvidence") -> bool:
         multi_tool = len(evidence.fixed_tools) > 1 or len(evidence.moving_tools) > 1
-        return multi_tool and bool(evidence.bilateral_classes)
+        return multi_tool and evidence.vessels_adequate and _paired_tool_class(evidence) is not None
 
     def reason(self, evidence: "RegistrationEvidence") -> str:
         return (
             f"{len(evidence.fixed_tools)} fundus / {len(evidence.moving_tools)} OCT tool "
-            "components discovered -- identity is ambiguous, so matching every bilateral "
-            "class without a crop or refinement instead of guessing"
+            "components, but forceps/cannula pair 1:1 and bilateral vessels are adequate "
+            "-- cropping on the paired tool, refining with Dice"
+        )
+
+    def active_classes(self, evidence: "RegistrationEvidence") -> tuple[str, ...]:
+        return evidence.bilateral_classes
+
+    def tip_class(self, evidence: "RegistrationEvidence") -> str | None:
+        return _paired_tool_class(evidence)
+
+
+class MultiToolPairedBranch(RegistrationBranch):
+    """Same resolvable forceps/cannula pairing as ``MultiToolPairedVesselBranch``,
+    but bilateral vessels are NOT adequate: still crop on the paired tool,
+    but no refinement (mirrors the tool-only rescue's caution about
+    refining a fit anchored on a single small instrument mask).
+    """
+
+    name = "multi_tool_paired"
+
+    def matches(self, evidence: "RegistrationEvidence") -> bool:
+        multi_tool = len(evidence.fixed_tools) > 1 or len(evidence.moving_tools) > 1
+        return multi_tool and not evidence.vessels_adequate and _paired_tool_class(evidence) is not None
+
+    def reason(self, evidence: "RegistrationEvidence") -> str:
+        return (
+            f"{len(evidence.fixed_tools)} fundus / {len(evidence.moving_tools)} OCT tool "
+            "components, but forceps/cannula pair 1:1 -- cropping on the paired tool, "
+            "no adequate bilateral vessels to refine against"
+        )
+
+    def active_classes(self, evidence: "RegistrationEvidence") -> tuple[str, ...]:
+        return evidence.bilateral_classes
+
+    def tip_class(self, evidence: "RegistrationEvidence") -> str | None:
+        return _paired_tool_class(evidence)
+
+
+class MultiToolAmbiguousVesselBranch(RegistrationBranch):
+    """>=2 tool components, no resolvable forceps/cannula pairing either,
+    but bilateral vessels are adequate: no crop (nothing safe to anchor
+    one on), but still refine -- the vessel evidence is trustworthy on its
+    own regardless of tool ambiguity.
+    """
+
+    name = "multi_tool_ambiguous_vessel"
+
+    def matches(self, evidence: "RegistrationEvidence") -> bool:
+        multi_tool = len(evidence.fixed_tools) > 1 or len(evidence.moving_tools) > 1
+        return (
+            multi_tool and bool(evidence.bilateral_classes)
+            and evidence.vessels_adequate and _paired_tool_class(evidence) is None
+        )
+
+    def reason(self, evidence: "RegistrationEvidence") -> str:
+        return (
+            f"{len(evidence.fixed_tools)} fundus / {len(evidence.moving_tools)} OCT tool "
+            "components with no resolvable forceps/cannula pairing, but bilateral vessels "
+            "are adequate -- matching every bilateral class without a crop, refining with Dice"
+        )
+
+    def active_classes(self, evidence: "RegistrationEvidence") -> tuple[str, ...]:
+        return evidence.bilateral_classes
+
+
+class MultiToolAmbiguousBranch(RegistrationBranch):
+    """>=2 tool components discovered in either image, no resolvable
+    forceps/cannula pairing, and no adequate bilateral vessels either.
+
+    Identity is genuinely ambiguous and there is nothing else trustworthy
+    to anchor on, so rather than guess a crop or an identity, this matches
+    every bilaterally-present class at once with no crop and no
+    refinement: the original safe, unopinionated fallback. Checked among
+    the first branches, since ambiguous tool evidence is risky regardless
+    of what else is present.
+    """
+
+    name = "multi_tool_ambiguous"
+
+    def matches(self, evidence: "RegistrationEvidence") -> bool:
+        multi_tool = len(evidence.fixed_tools) > 1 or len(evidence.moving_tools) > 1
+        return (
+            multi_tool and bool(evidence.bilateral_classes)
+            and not evidence.vessels_adequate and _paired_tool_class(evidence) is None
+        )
+
+    def reason(self, evidence: "RegistrationEvidence") -> str:
+        return (
+            f"{len(evidence.fixed_tools)} fundus / {len(evidence.moving_tools)} OCT tool "
+            "components with no resolvable forceps/cannula pairing and no adequate bilateral "
+            "vessels -- matching every bilateral class without a crop or refinement"
         )
 
     def active_classes(self, evidence: "RegistrationEvidence") -> tuple[str, ...]:
@@ -679,7 +797,9 @@ class RuleBasedMaskRegistrationPipeline:
                     tip_fixed[index] = 0
         active = tuple(pair.class_names.index(name) for name in plan.active_classes)
         tip_tool_names = tuple(name for name in plan.active_classes if name in TOOL_CLASSES)
-        tip_tool_name = tip_tool_names[0] if len(tip_tool_names) == 1 else None
+        tip_tool_name = plan.explicit_tip_class or (
+            tip_tool_names[0] if len(tip_tool_names) == 1 else None
+        )
         metadata = {
             **pair.metadata,
             "active_class_indices": active,
