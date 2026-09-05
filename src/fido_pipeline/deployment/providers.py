@@ -184,6 +184,28 @@ class SemanticMaskProvider(MaskProvider):
 
     def provide(self, source: np.ndarray) -> MaskPrediction:
         started = perf_counter()
+        probability, diagnostics = self.predict_raw_probability(source)
+        probability = self.postprocessor(probability)
+        thresholds = self._thresholds()
+        mask = probability >= thresholds[:, None, None]
+        if self.postprocessor.resolves_identity and self._tool_indices:
+            tool_indices = np.asarray(self._tool_indices)
+            mask[tool_indices] |= probability[tool_indices] > 0
+        transform = self._resolve_source_to_mask(source, probability.shape[-2:])
+        return MaskPrediction(
+            probability=probability, mask=mask,
+            class_names=self.output_class_names, source_to_mask=transform,
+            runtime_ms=(perf_counter() - started) * 1000,
+            diagnostics=diagnostics,
+        )
+
+    def predict_raw_probability(self, source: np.ndarray) -> tuple[np.ndarray, dict]:
+        """Return fused, mapped probabilities before threshold/postprocessing.
+
+        This public boundary lets an HPO job cache expensive ensemble inference
+        once on job-local SSD while varying thresholds without changing the
+        normal deployment path.
+        """
         prepared, diagnostics = self.preprocessor.prepare(source)
         individual = tuple(
             np.asarray(predictor.predict_probability(prepared), dtype=np.float32)
@@ -193,28 +215,11 @@ class SemanticMaskProvider(MaskProvider):
             raise ValueError("model output channels do not match configured class_names")
         merged = self._resize(self.merger.merge(individual))
         probability = self._map_classes(merged)
-        probability = self.postprocessor(probability)
-        thresholds = self._thresholds()
-        mask = probability >= thresholds[:, None, None]
-        if self.postprocessor.resolves_identity and self._tool_indices:
-            # The postprocessor already committed each unionized pixel to one
-            # tool identity (zeroing every other channel there). Re-thresholding
-            # a resolved pixel against that class's own calibrated bar punches
-            # holes in an otherwise-correct object whenever the bar sits above
-            # the postprocessor's 0.5 discovery threshold (e.g. endoilluminator
-            # at 0.675). A resolved pixel counts regardless of that bar.
-            tool_indices = np.asarray(self._tool_indices)
-            mask[tool_indices] |= probability[tool_indices] > 0
-        transform = self._resolve_source_to_mask(source, probability.shape[-2:])
-        return MaskPrediction(
-            probability=probability, mask=mask,
-            class_names=self.output_class_names, source_to_mask=transform,
-            runtime_ms=(perf_counter() - started) * 1000,
-            diagnostics={
-                **diagnostics, "ensemble_size": len(individual),
-                "output_shape": tuple(probability.shape[-2:]),
-            },
-        )
+        return probability, {
+            **diagnostics, "ensemble_size": len(individual),
+            "output_shape": tuple(probability.shape[-2:]),
+            "probability_stage": "pre_threshold_pre_object_consistency",
+        }
 
     def _resize(self, probability):
         if probability.shape[-2:] == self.output_shape:

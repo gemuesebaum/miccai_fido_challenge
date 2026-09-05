@@ -140,6 +140,44 @@ def main() -> None:
         help="Boundary-overlap loss over the tool union (background_softmax only).",
     )
     parser.add_argument(
+        "--tool-skeleton-recall-weight", type=float, default=0.0,
+        help="Skeleton Recall Loss (Kirchhoff et al., MICCAI 2024) over the tool "
+        "union: recall evaluated only at the GT skeleton's fixed pixel locations, "
+        "with no differentiable skeletonization of the prediction, so a fat "
+        "prediction can't satisfy it the way it can satisfy clDice "
+        "(background_softmax only).",
+    )
+    parser.add_argument(
+        "--tool-signed-boundary-weight", type=float, default=0.0,
+        help="Boundary loss (Kervadec et al., 2019, 'Boundary loss for highly "
+        "unbalanced segmentation'): predicted probability weighted by the GT's "
+        "signed distance transform (positive outside, negative inside), unlike "
+        "--tool-boundary-weight's binary boundary-strip Dice, this scales with "
+        "how far outside the true boundary probability mass sits "
+        "(background_softmax only).",
+    )
+    parser.add_argument(
+        "--tool-thinness-bce-weight", type=float, default=0.0,
+        help="Extra per-pixel CE weight biased toward pixels with small local "
+        "clearance (distance to the mask boundary), capped at "
+        "--thinness-cap-px -- geometry-local unlike --tool-object-tip-weight's "
+        "class-wide anchor-to-farthest-point weighting, so it can't inflate an "
+        "already-thin shaft the way that term does (background_softmax only).",
+    )
+    parser.add_argument("--thinness-focus-strength", type=float, default=3.0)
+    parser.add_argument("--thinness-cap-px", type=float, default=6.0)
+    parser.add_argument(
+        "--tool-focal-tversky-weight", type=float, default=0.0,
+        help="Focal Tversky Loss (Abraham & Khan, 2019) over the tool union: "
+        "Tversky index with alpha/beta favoring recall (missed pixels cost more "
+        "than extra pixels), raised to a focusing exponent that additionally "
+        "amplifies loss on hard, already-hard-to-hit regions like a thin tip "
+        "(background_softmax only).",
+    )
+    parser.add_argument("--focal-tversky-alpha", type=float, default=0.3)
+    parser.add_argument("--focal-tversky-beta", type=float, default=0.7)
+    parser.add_argument("--focal-tversky-gamma", type=float, default=0.75)
+    parser.add_argument(
         "--tip-zoom-probability", type=float, default=0.0,
         help="Probability of replacing a full-frame tool sample with a crop zoomed "
         "on the tip proxy above, upsampled back to full frame size (tools_no_ilm "
@@ -296,9 +334,13 @@ def main() -> None:
         parser.error("--tip-zoom-probability requires tools_no_ilm with the full spatial strategy")
     if (
         args.tool_object_tip_weight or args.tool_cldice_weight or args.tool_boundary_weight
+        or args.tool_skeleton_recall_weight or args.tool_signed_boundary_weight
+        or args.tool_thinness_bce_weight or args.tool_focal_tversky_weight
     ) and args.loss_profile != "background_softmax":
         parser.error(
-            "--tool-object-tip-weight/--tool-cldice-weight/--tool-boundary-weight "
+            "--tool-object-tip-weight/--tool-cldice-weight/--tool-boundary-weight/"
+            "--tool-skeleton-recall-weight/--tool-signed-boundary-weight/"
+            "--tool-thinness-bce-weight/--tool-focal-tversky-weight "
             "only apply to loss-profile=background_softmax"
         )
     if args.model_variant in (
@@ -333,6 +375,15 @@ def main() -> None:
         tip_focus_strength=args.tip_focus_strength,
         tool_cldice_weight=args.tool_cldice_weight,
         tool_boundary_weight=args.tool_boundary_weight,
+        tool_skeleton_recall_weight=args.tool_skeleton_recall_weight,
+        tool_signed_boundary_weight=args.tool_signed_boundary_weight,
+        tool_thinness_bce_weight=args.tool_thinness_bce_weight,
+        thinness_focus_strength=args.thinness_focus_strength,
+        thinness_cap_px=args.thinness_cap_px,
+        tool_focal_tversky_weight=args.tool_focal_tversky_weight,
+        focal_tversky_alpha=args.focal_tversky_alpha,
+        focal_tversky_beta=args.focal_tversky_beta,
+        focal_tversky_gamma=args.focal_tversky_gamma,
     ) if args.loss_profile == "background_softmax" else MultilabelSegmentationLoss(
         class_weights=selected_weights,
         vessel_index=dataset.class_names.index("vessels") if has_vessels else 0,
@@ -434,6 +485,15 @@ def main() -> None:
                 "tip_focus_strength": args.tip_focus_strength,
                 "tool_cldice_weight": args.tool_cldice_weight,
                 "tool_boundary_weight": args.tool_boundary_weight,
+                "tool_skeleton_recall_weight": args.tool_skeleton_recall_weight,
+                "tool_signed_boundary_weight": args.tool_signed_boundary_weight,
+                "tool_thinness_bce_weight": args.tool_thinness_bce_weight,
+                "thinness_focus_strength": args.thinness_focus_strength,
+                "thinness_cap_px": args.thinness_cap_px,
+                "tool_focal_tversky_weight": args.tool_focal_tversky_weight,
+                "focal_tversky_alpha": args.focal_tversky_alpha,
+                "focal_tversky_beta": args.focal_tversky_beta,
+                "focal_tversky_gamma": args.focal_tversky_gamma,
             },
             "raw_root": str(args.raw.resolve()),
             "semantic_mask_cache": str(args.mask_cache.resolve()),

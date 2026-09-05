@@ -3,6 +3,9 @@ from .comparison import BenchmarkRunComparator
 from .hpo import MaskRegistrationHPO
 from .models import BenchmarkCase, segmented_benchmark_case
 from .pipeline_runner import ChallengePipelineBenchmarkRunner
+from .pipeline_hpo import (
+    EnsembleProbabilityCache, ErrorQuintileScenarioSampler, ProductionPipelineHPO,
+)
 from .recorder import JsonlBenchmarkRecorder, json_safe
 from .recipes import RecipeRegistry, RecipeSpecification, resolve_device
 from .refinement_and_pso_analysis import (
@@ -18,4 +21,5 @@ __all__ = [
     "resolve_device", "segmented_benchmark_case", "select_benchmark_subset", "select_case_ids",
     "ChallengePipelineBenchmarkRunner",
     "PSORangeAnalyzer", "RefinementEffectAnalyzer", "decompose_homography_delta", "paired_case_comparison",
+    "EnsembleProbabilityCache", "ErrorQuintileScenarioSampler", "ProductionPipelineHPO",
 ]

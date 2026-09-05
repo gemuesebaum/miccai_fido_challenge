@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
+from collections.abc import Sequence
 import shutil
 import tempfile
 import zipfile
@@ -31,10 +32,11 @@ class SpecialistRun:
 
 @dataclass(frozen=True, slots=True)
 class FourSpecialistSubmission:
-    fundus_vessels: SpecialistRun
-    fundus_tools: SpecialistRun
-    oct_vessels: SpecialistRun
-    oct_tools: SpecialistRun
+    fundus_vessels: SpecialistRun | Sequence[SpecialistRun]
+    fundus_tools: SpecialistRun | Sequence[SpecialistRun]
+    oct_vessels: SpecialistRun | Sequence[SpecialistRun]
+    oct_tools: SpecialistRun | Sequence[SpecialistRun]
+    threshold: float | None = None
     recipe: str = "hpo_winner_auc06740"
     adaptive_registration: dict = field(default_factory=lambda: {
         "enabled": True,
@@ -62,8 +64,10 @@ class FidoSubmissionPreparer:
     ) -> Path:
         destination = Path(destination).resolve()
         hub = Path(torch_hub).resolve() if torch_hub else self.root / "weights/torch/hub"
+        groups = self._run_groups(specification)
         checkpoints = {
-            name: run.resolve_checkpoint() for name, run in self._runs(specification).items()
+            f"{name}_{index}": run.resolve_checkpoint()
+            for name, runs in groups.items() for index, run in enumerate(runs)
         }
         self._validate_specialists(checkpoints)
         configuration = {
@@ -75,10 +79,14 @@ class FidoSubmissionPreparer:
             },
         }
         builder = SubmissionBundleBuilder(configuration=configuration)
-        builder.add_fundus(checkpoints["fundus_vessels"], architecture=specification.fundus_vessels.architecture)
-        builder.add_fundus(checkpoints["fundus_tools"], architecture=specification.fundus_tools.architecture)
-        builder.add_oct(checkpoints["oct_vessels"], architecture=specification.oct_vessels.architecture)
-        builder.add_oct(checkpoints["oct_tools"], architecture=specification.oct_tools.architecture)
+        for index, run in enumerate(groups["fundus_vessels"]):
+            builder.add_fundus(checkpoints[f"fundus_vessels_{index}"], architecture=run.architecture, threshold=specification.threshold)
+        for index, run in enumerate(groups["fundus_tools"]):
+            builder.add_fundus(checkpoints[f"fundus_tools_{index}"], architecture=run.architecture, threshold=specification.threshold)
+        for index, run in enumerate(groups["oct_vessels"]):
+            builder.add_oct(checkpoints[f"oct_vessels_{index}"], architecture=run.architecture, threshold=specification.threshold)
+        for index, run in enumerate(groups["oct_tools"]):
+            builder.add_oct(checkpoints[f"oct_tools_{index}"], architecture=run.architecture, threshold=specification.threshold)
 
         destination.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="fido_submission_") as temporary:
@@ -89,8 +97,11 @@ class FidoSubmissionPreparer:
                 "schema_version": 1,
                 "checkpoints": {name: str(path) for name, path in checkpoints.items()},
                 "architectures": {
-                    name: run.architecture for name, run in self._runs(specification).items()
+                    name: [run.architecture for run in runs]
+                    for name, runs in groups.items()
                 },
+                "fusion": "arithmetic_mean_probability",
+                "threshold": specification.threshold,
                 "configuration": configuration,
             }
             (stage / "submission_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
@@ -120,10 +131,14 @@ class FidoSubmissionPreparer:
                         ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "notebooks"))
 
     @staticmethod
-    def _runs(specification):
-        return {name: getattr(specification, name) for name in (
-            "fundus_vessels", "fundus_tools", "oct_vessels", "oct_tools",
-        )}
+    def _run_groups(specification):
+        groups = {}
+        for name in ("fundus_vessels", "fundus_tools", "oct_vessels", "oct_tools"):
+            value = getattr(specification, name)
+            groups[name] = (value,) if isinstance(value, SpecialistRun) else tuple(value)
+            if not groups[name]:
+                raise ValueError(f"empty specialist group: {name}")
+        return groups
 
     @staticmethod
     def _validate_specialists(checkpoints: dict[str, Path]) -> None:
@@ -150,7 +165,8 @@ class FidoSubmissionPreparer:
                 {"forceps", "endoilluminator", "cannula"},
             ),
         }
-        for name, checkpoint in checkpoints.items():
+        for member_name, checkpoint in checkpoints.items():
+            name = member_name.rsplit("_", 1)[0]
             payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
             classes = set(payload.get("configuration", {}).get("class_names", ()))
             if classes not in expected[name]:

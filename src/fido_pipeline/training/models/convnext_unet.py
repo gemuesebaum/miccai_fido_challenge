@@ -366,3 +366,140 @@ class OCTEnfaceConvNeXtUNet(ConvNeXtUNet):
     """Three deterministic OCT projections consumed directly as image channels."""
 
     pass
+
+
+class TipJunctionHeatmapConvNeXtUNet(FundusHighResolutionConvNeXtUNet):
+    """Full-resolution (tip, junction) heatmaps plus a per-channel presence logit.
+
+    Channel 0 is the class-agnostic tip heatmap (0-2 instances get baked into
+    one target via an elementwise max, see the loss module), channel 1 is
+    the junction heatmap (forceps only; ~0 target elsewhere). The presence
+    head reads the same global-context bottleneck feature the segmentation
+    models already pool for their own context branch -- "is this keypoint
+    even in the frame" is a whole-image question, unlike "where is it",
+    which is why it gets its own head instead of being read off the
+    heatmap's peak value.
+    """
+
+    HEATMAP_CHANNELS = 2  # tip, junction
+
+    def __init__(
+        self, *, pretrained: bool = True, deep_supervision: bool = True,
+        backbone: str = "tiny", stem: str = "patchify",
+    ) -> None:
+        super().__init__(
+            self.HEATMAP_CHANNELS, pretrained=pretrained, deep_supervision=deep_supervision,
+            backbone=backbone, global_context=True, stem=stem,
+        )
+        bottleneck_channels = 768  # tiny/small share this width; see class docstring above
+        self.presence_head = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1), nn.Flatten(),
+            nn.Linear(bottleneck_channels, 64), nn.GELU(), nn.Linear(64, self.HEATMAP_CHANNELS),
+        )
+
+    def forward(self, image):
+        output_shape = image.shape[-2:]
+        skips, full_skip, half_skip = self._encode(image)
+        presence_logits = self.presence_head(skips[3])
+        scale_16 = self.decoder3(skips[3], skips[2])
+        scale_8 = self.decoder2(scale_16, skips[1])
+        scale_4 = self.decoder1(scale_8, skips[0])
+        scale_2 = self.refine_half(scale_4, half_skip)
+        scale_1 = self.refine_full(scale_2, full_skip)
+        heatmaps = self._primary_logits(scale_1)
+        if not self.training or not self.deep_supervision:
+            return heatmaps, presence_logits
+        auxiliary_2 = functional.interpolate(
+            self.auxiliary_head_2(scale_2), size=output_shape, mode="bilinear", align_corners=False,
+        )
+        auxiliary_4 = functional.interpolate(
+            self.auxiliary_head_4(scale_4), size=output_shape, mode="bilinear", align_corners=False,
+        )
+        auxiliary_8 = functional.interpolate(
+            self.auxiliary_head_8(scale_8), size=output_shape, mode="bilinear", align_corners=False,
+        )
+        auxiliary_16 = functional.interpolate(
+            self.auxiliary_head_16(scale_16), size=output_shape, mode="bilinear", align_corners=False,
+        )
+        return (heatmaps, auxiliary_2, auxiliary_4, auxiliary_8, auxiliary_16), presence_logits
+
+
+class TipJunctionSegmentationConvNeXtUNet(TipJunctionHeatmapConvNeXtUNet):
+    """TipJunctionHeatmapConvNeXtUNet plus an auxiliary tool-segmentation head.
+
+    Junction detection is fundamentally a shape question -- "where does
+    this object's width change from thin to thick" -- that a segmentation
+    head must already answer correctly (getting the object's boundary/width
+    right at every point) to segment the tool well, independent of whether
+    the raw en-face OCT projection makes that transition visually obvious
+    on its own. Supervising the shared encoder/decoder with real per-pixel
+    tool masks (semantic_masks_v1, already in the same raw-scan/native
+    convention as this model's own input for both modalities) is meant to
+    give the network that shape representation directly, as a scaffold, if
+    it isn't otherwise picking it up from the heatmap/presence losses alone.
+
+    The segmentation head reads the same full-resolution decoder features
+    as the heatmap head (``scale_1``) and is purely an auxiliary training
+    signal -- it changes nothing about the deployed keypoint contract other
+    than returning one extra tuple element, which callers that don't care
+    about it can simply ignore.
+    """
+
+    SEGMENTATION_CLASSES = 2  # forceps, cannula -- matches extract_tool_keypoints.TOOL_CLASSES
+
+    def __init__(
+        self, *, pretrained: bool = True, deep_supervision: bool = True,
+        backbone: str = "tiny", stem: str = "patchify",
+    ) -> None:
+        super().__init__(
+            pretrained=pretrained, deep_supervision=deep_supervision, backbone=backbone, stem=stem,
+        )
+        self.segmentation_head = nn.Conv2d(32, self.SEGMENTATION_CLASSES, 1)
+        self.segmentation_auxiliary_2 = nn.Conv2d(48, self.SEGMENTATION_CLASSES, 1)
+        self.segmentation_auxiliary_4 = nn.Conv2d(96, self.SEGMENTATION_CLASSES, 1)
+        self.segmentation_auxiliary_8 = nn.Conv2d(192, self.SEGMENTATION_CLASSES, 1)
+        self.segmentation_auxiliary_16 = nn.Conv2d(384, self.SEGMENTATION_CLASSES, 1)
+
+    def forward(self, image):
+        output_shape = image.shape[-2:]
+        skips, full_skip, half_skip = self._encode(image)
+        presence_logits = self.presence_head(skips[3])
+        scale_16 = self.decoder3(skips[3], skips[2])
+        scale_8 = self.decoder2(scale_16, skips[1])
+        scale_4 = self.decoder1(scale_8, skips[0])
+        scale_2 = self.refine_half(scale_4, half_skip)
+        scale_1 = self.refine_full(scale_2, full_skip)
+        heatmaps = self._primary_logits(scale_1)
+        segmentation = self.segmentation_head(scale_1)
+        if not self.training or not self.deep_supervision:
+            return heatmaps, presence_logits, segmentation
+        auxiliary_2 = functional.interpolate(
+            self.auxiliary_head_2(scale_2), size=output_shape, mode="bilinear", align_corners=False,
+        )
+        auxiliary_4 = functional.interpolate(
+            self.auxiliary_head_4(scale_4), size=output_shape, mode="bilinear", align_corners=False,
+        )
+        auxiliary_8 = functional.interpolate(
+            self.auxiliary_head_8(scale_8), size=output_shape, mode="bilinear", align_corners=False,
+        )
+        auxiliary_16 = functional.interpolate(
+            self.auxiliary_head_16(scale_16), size=output_shape, mode="bilinear", align_corners=False,
+        )
+        segmentation_auxiliary_2 = functional.interpolate(
+            self.segmentation_auxiliary_2(scale_2), size=output_shape, mode="bilinear", align_corners=False,
+        )
+        segmentation_auxiliary_4 = functional.interpolate(
+            self.segmentation_auxiliary_4(scale_4), size=output_shape, mode="bilinear", align_corners=False,
+        )
+        segmentation_auxiliary_8 = functional.interpolate(
+            self.segmentation_auxiliary_8(scale_8), size=output_shape, mode="bilinear", align_corners=False,
+        )
+        segmentation_auxiliary_16 = functional.interpolate(
+            self.segmentation_auxiliary_16(scale_16), size=output_shape, mode="bilinear", align_corners=False,
+        )
+        return (
+            (heatmaps, auxiliary_2, auxiliary_4, auxiliary_8, auxiliary_16),
+            presence_logits,
+            (segmentation, segmentation_auxiliary_2, segmentation_auxiliary_4,
+             segmentation_auxiliary_8, segmentation_auxiliary_16),
+        )

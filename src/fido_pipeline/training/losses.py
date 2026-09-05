@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import numpy as np
 import torch
+from scipy.ndimage import distance_transform_edt
 from torch import nn
 from torch.nn import functional as functional
 
@@ -60,6 +62,96 @@ def _tip_weight_map(mask: torch.Tensor) -> torch.Tensor:
     weight = distance * mask.float()
     peak = weight.amax().clamp_min(1e-6)
     return weight / peak
+
+
+def _skeleton_recall_loss(predicted: torch.Tensor, true_mask: torch.Tensor, iterations: int) -> torch.Tensor:
+    """Skeleton Recall Loss (Kirchhoff et al., MICCAI 2024, "Skeleton Recall
+    Loss for Connectivity Conserving and Resource Efficient Deep Learning
+    Based Tubular Structure Segmentation"). Unlike clDice, this never
+    skeletonizes the *prediction* -- only the (fixed, non-differentiable) GT
+    mask is skeletonized, then detached, so it can't be gamed by a fat blob
+    whose own soft-skeleton happens to still pass near the centerline. The
+    prediction only has to place probability mass on those precomputed
+    centerline pixels; it is never asked whether it is itself thin, which is
+    exactly the width-hedging failure mode clDice's differentiable-prediction
+    skeletonization is prone to.
+    """
+    true_skeleton = _soft_skeleton(true_mask, iterations).detach()
+    recall = (true_skeleton * predicted).sum() / true_skeleton.sum().clamp_min(1e-6)
+    return 1.0 - recall
+
+
+def _signed_distance_map(mask: torch.Tensor) -> torch.Tensor:
+    """Detached signed distance transform of one binary mask (B, 1, H, W):
+    zero on the boundary, growing positive outside the mask and negative
+    inside it -- the weighting used by Kervadec et al., 2019 ("Boundary loss
+    for highly unbalanced segmentation"). Computed once per target via
+    ``scipy.ndimage.distance_transform_edt`` (there is no gradient through a
+    fixed target anyway), unlike this codebase's existing
+    ``_boundary_strength``, which is only a binary dilate-minus-erode
+    boundary *strip* indicator -- a Dice-style overlap measure with no
+    distance information, so it can't tell "1 pixel over the line" from "50
+    pixels over the line" the way a true signed distance field can.
+    """
+    device = mask.device
+    array = mask.detach().cpu().numpy().astype(bool)
+    signed = np.empty(array.shape, dtype=np.float32)
+    for index in np.ndindex(array.shape[:-2]):
+        positive = array[index]
+        if not positive.any():
+            signed[index] = 0.0
+            continue
+        negative = ~positive
+        signed[index] = (
+            distance_transform_edt(negative) * negative
+            - (distance_transform_edt(positive) - 1) * positive
+        )
+    return torch.from_numpy(signed).to(device=device, dtype=torch.float32)
+
+
+def _thinness_weight_map(mask: torch.Tensor, *, cap_px: float = 6.0) -> torch.Tensor:
+    """Per-pixel weight over one binary object mask (H, W) emphasizing
+    genuinely thin regions via local clearance, not the whole object's class
+    identity. Unlike ``_tip_weight_map`` (which raises the weight of an
+    entire class-wide region -- the reason the user's earlier "higher
+    weighting of the tip" attempt made the tip enlarge instead of staying
+    thin), this reacts only to how thin the shape is *at that exact pixel*:
+    each foreground pixel's distance to the mask boundary (its local
+    half-width) is inverted and clipped at ``cap_px``, so a pixel more than
+    ``cap_px`` from any boundary -- i.e. sitting inside broad, already
+    easy-to-segment tool body -- gets ~0 extra weight, while a pixel 1px from
+    the boundary (a shaft/tip only 1-2px wide) gets full weight. Returns
+    zeros where the mask is empty.
+    """
+    if not bool(mask.any()):
+        return torch.zeros_like(mask, dtype=torch.float32)
+    mask_np = mask.detach().cpu().numpy().astype(bool)
+    inside_distance = distance_transform_edt(mask_np)
+    clipped = np.clip(inside_distance, 1.0, cap_px)
+    thinness = (cap_px - clipped) / (cap_px - 1.0)
+    thinness = thinness * mask_np
+    return torch.as_tensor(thinness, dtype=torch.float32, device=mask.device)
+
+
+def _focal_tversky_loss(
+    predicted: torch.Tensor, true_mask: torch.Tensor, *, alpha: float, beta: float, gamma: float,
+) -> torch.Tensor:
+    """Focal Tversky Loss (Abraham & Khan, 2019, "A Novel Focal Tversky Loss
+    Function With Improved Attention U-Net for Lesion Segmentation").
+    Tversky's ``alpha``/``beta`` let false negatives (missed tip pixels) cost
+    more than false positives (``beta > alpha`` recall-favoring, unlike
+    plain Dice's implicit 0.5/0.5), and the ``gamma`` focusing exponent
+    additionally amplifies the loss on hard cases -- i.e. anything already
+    hard to hit, such as a 1-2px cannula tip -- exactly where Dice's overlap
+    ratio is least sensitive to a handful of pixels either way.
+    """
+    true_positive = (predicted * true_mask).sum()
+    false_positive = (predicted * (1 - true_mask)).sum()
+    false_negative = ((1 - predicted) * true_mask).sum()
+    tversky_index = (true_positive + 1) / (
+        true_positive + alpha * false_positive + beta * false_negative + 1
+    )
+    return (1 - tversky_index).clamp_min(1e-6) ** gamma
 
 
 class MultilabelSegmentationLoss(nn.Module):
@@ -422,6 +514,15 @@ class ExclusiveClassSegmentationLoss(nn.Module):
         tool_cldice_weight: float = 0.0,
         tool_boundary_weight: float = 0.0,
         skeleton_iterations: int = 10,
+        tool_skeleton_recall_weight: float = 0.0,
+        tool_signed_boundary_weight: float = 0.0,
+        tool_thinness_bce_weight: float = 0.0,
+        thinness_focus_strength: float = 3.0,
+        thinness_cap_px: float = 6.0,
+        tool_focal_tversky_weight: float = 0.0,
+        focal_tversky_alpha: float = 0.3,
+        focal_tversky_beta: float = 0.7,
+        focal_tversky_gamma: float = 0.75,
     ) -> None:
         super().__init__()
         weights = torch.tensor((float(background_weight), *class_weights), dtype=torch.float32)
@@ -437,6 +538,15 @@ class ExclusiveClassSegmentationLoss(nn.Module):
         self.tool_cldice_weight = float(tool_cldice_weight)
         self.tool_boundary_weight = float(tool_boundary_weight)
         self.skeleton_iterations = int(skeleton_iterations)
+        self.tool_skeleton_recall_weight = float(tool_skeleton_recall_weight)
+        self.tool_signed_boundary_weight = float(tool_signed_boundary_weight)
+        self.tool_thinness_bce_weight = float(tool_thinness_bce_weight)
+        self.thinness_focus_strength = float(thinness_focus_strength)
+        self.thinness_cap_px = float(thinness_cap_px)
+        self.tool_focal_tversky_weight = float(tool_focal_tversky_weight)
+        self.focal_tversky_alpha = float(focal_tversky_alpha)
+        self.focal_tversky_beta = float(focal_tversky_beta)
+        self.focal_tversky_gamma = float(focal_tversky_gamma)
 
     def forward(self, logits, target, valid=None):
         if isinstance(logits, dict):
@@ -506,12 +616,39 @@ class ExclusiveClassSegmentationLoss(nn.Module):
             pixel_weight = (1. + self.tip_focus_strength * tip_weight) * pixel_valid
             tip_ce_loss = (ce_pixels * pixel_weight).sum() / pixel_weight.sum().clamp_min(1e-6)
 
-        # Topology continuity over the tool union -- plain per-pixel CE/Dice
-        # under-penalizes small breaks in a thin instrument shaft, which is a
-        # plausible direct cause of holes in the predicted mask.
+        # Geometry-local counterpart to the tip-weight term above: instead of
+        # a single class-wide anchor-to-farthest-point weighting (which,
+        # applied everywhere along the shaft, pushed the whole tip region to
+        # enlarge rather than stay thin), this only up-weights pixels that
+        # are *themselves* locally thin, wherever they occur.
+        thinness_ce_loss = logits.new_tensor(0.0)
+        if self.tool_indices and self.tool_thinness_bce_weight:
+            thinness_weight = torch.zeros_like(target[:, 0])
+            for batch_index in range(target.shape[0]):
+                for class_index in self.tool_indices:
+                    class_mask = target[batch_index, class_index] > .5
+                    if class_mask.any():
+                        thinness_weight[batch_index] = torch.maximum(
+                            thinness_weight[batch_index],
+                            _thinness_weight_map(class_mask, cap_px=self.thinness_cap_px),
+                        )
+            pixel_weight = (1. + self.thinness_focus_strength * thinness_weight) * pixel_valid
+            thinness_ce_loss = (ce_pixels * pixel_weight).sum() / pixel_weight.sum().clamp_min(1e-6)
+
+        # Topology/shape terms over the tool union -- plain per-pixel CE/Dice
+        # under-penalizes small breaks or boundary drift in a thin instrument
+        # shaft, which is a plausible direct cause of holes/enlargement in
+        # the predicted mask.
         tool_cldice_loss = logits.new_tensor(0.0)
         tool_boundary_loss = logits.new_tensor(0.0)
-        if self.tool_indices and (self.tool_cldice_weight or self.tool_boundary_weight):
+        tool_skeleton_recall_loss = logits.new_tensor(0.0)
+        tool_signed_boundary_loss = logits.new_tensor(0.0)
+        tool_focal_tversky_loss = logits.new_tensor(0.0)
+        tool_shape_weights = (
+            self.tool_cldice_weight, self.tool_boundary_weight, self.tool_skeleton_recall_weight,
+            self.tool_signed_boundary_weight, self.tool_focal_tversky_weight,
+        )
+        if self.tool_indices and any(tool_shape_weights):
             tool_channels = [index + 1 for index in self.tool_indices]
             predicted_tool = masked_probability[:, tool_channels].amax(dim=1, keepdim=True)
             true_tool = masked_truth[:, tool_channels].amax(dim=1, keepdim=True)
@@ -527,12 +664,31 @@ class ExclusiveClassSegmentationLoss(nn.Module):
                 boundary_intersection = (predicted_boundary * true_boundary).sum()
                 boundary_denominator = predicted_boundary.sum() + true_boundary.sum()
                 tool_boundary_loss = 1 - (2 * boundary_intersection + 1) / (boundary_denominator + 1)
+            if self.tool_skeleton_recall_weight:
+                tool_skeleton_recall_loss = _skeleton_recall_loss(
+                    predicted_tool, true_tool, self.skeleton_iterations,
+                )
+            if self.tool_signed_boundary_weight:
+                signed_distance = _signed_distance_map(true_tool)
+                tool_signed_boundary_loss = (
+                    (signed_distance * predicted_tool).sum() / mask.sum().clamp_min(1e-6)
+                )
+            if self.tool_focal_tversky_weight:
+                tool_focal_tversky_loss = _focal_tversky_loss(
+                    predicted_tool, true_tool,
+                    alpha=self.focal_tversky_alpha, beta=self.focal_tversky_beta,
+                    gamma=self.focal_tversky_gamma,
+                )
 
         total = (
             self.ce_weight * ce + self.dice_weight * dice_loss
             + self.tool_object_tip_weight * tip_ce_loss
+            + self.tool_thinness_bce_weight * thinness_ce_loss
             + self.tool_cldice_weight * tool_cldice_loss
             + self.tool_boundary_weight * tool_boundary_loss
+            + self.tool_skeleton_recall_weight * tool_skeleton_recall_loss
+            + self.tool_signed_boundary_weight * tool_signed_boundary_loss
+            + self.tool_focal_tversky_weight * tool_focal_tversky_loss
         )
         return total, {
             "loss": total.detach(),
@@ -545,6 +701,192 @@ class ExclusiveClassSegmentationLoss(nn.Module):
             "background_dice": dice_per_class[0].detach(),
             "cldice_loss": tool_cldice_loss.detach(),
             "tool_object_tip_loss": tip_ce_loss.detach(),
+            "tool_thinness_bce_loss": thinness_ce_loss.detach(),
             "tool_cldice_loss": tool_cldice_loss.detach(),
             "tool_boundary_loss": tool_boundary_loss.detach(),
+            "tool_skeleton_recall_loss": tool_skeleton_recall_loss.detach(),
+            "tool_signed_boundary_loss": tool_signed_boundary_loss.detach(),
+            "tool_focal_tversky_loss": tool_focal_tversky_loss.detach(),
         }
+
+
+class HeatmapPresenceLoss(nn.Module):
+    """Gaussian-heatmap regression + per-channel presence classification.
+
+    Expects the model output as produced by ``TipJunctionHeatmapConvNeXtUNet``:
+    ``(heatmap_logits, presence_logits)`` where ``heatmap_logits`` is either a
+    single ``(B, 2, H, W)`` tensor (eval) or a tuple of same-resolution
+    tensors -- primary head plus deep-supervision auxiliary heads, all
+    already upsampled to the input resolution inside the model's own
+    ``forward`` -- during training.
+
+    Unlike direct coordinate regression, an all-zero target for an absent
+    keypoint is a perfectly consistent heatmap-loss target, so there is no
+    masking here beyond the dataset's own ``valid`` map. The heatmap term
+    is Adaptive Wing Loss (Wang et al., ICCV 2019, "Adaptive Wing Loss for
+    Robust Face Alignment via Heatmap Regression"), not plain MSE or a
+    CornerNet/CenterNet-style focal loss -- see ``_heatmap_term``'s
+    docstring for why plain per-pixel MSE collapses to a degenerate,
+    input-independent peak on grids this large relative to the keypoint
+    blob, and why AWing (built for exactly this sparse-landmark regime,
+    unlike CornerNet/CenterNet's crowded-object-detection setting) is the
+    more directly applicable published fix.
+    """
+
+    def __init__(
+        self, *, presence_weight: float = 1.0, heatmap_weight: float = 1.0,
+        deep_supervision_weights: tuple[float, ...] = (1.0, 0.4, 0.3, 0.2, 0.1),
+        awing_omega: float = 14.0, awing_theta: float = 0.5,
+        awing_epsilon: float = 1.0, awing_alpha: float = 2.1,
+        channel_weights: tuple[float, ...] = (1.0, 2.0),
+    ) -> None:
+        super().__init__()
+        self.presence_weight = float(presence_weight)
+        self.heatmap_weight = float(heatmap_weight)
+        self.deep_supervision_weights = tuple(map(float, deep_supervision_weights))
+        self.awing_omega = float(awing_omega)
+        self.awing_theta = float(awing_theta)
+        self.awing_epsilon = float(awing_epsilon)
+        self.awing_alpha = float(awing_alpha)
+        # (tip, junction) by CHANNEL_NAMES order. Junction is positive in
+        # only ~48% of tool_keypoints_v1 frames (forceps only, and only when
+        # actually in view) vs tip's ~100% -- an untreated per-pixel loss
+        # summed across both channels gives junction proportionally less
+        # total gradient exposure over an epoch just from being present
+        # less often, on top of the usual foreground/background imbalance
+        # AWing already addresses within a single channel. This compensates
+        # at the channel level the same way AWing/focal losses already
+        # compensate at the pixel level.
+        self.channel_weights = tuple(map(float, channel_weights))
+
+    def _adaptive_wing(self, prediction, target):
+        """Wang et al., ICCV 2019, eq. 6-8. Near a true peak (target->1) the
+        loss shape is close to linear (L1-like: strong, non-vanishing
+        gradient even for small remaining errors, unlike L2 which flattens
+        out near convergence). Far from any peak (target->0) it's close to
+        quadratic, and the piecewise-linear tail beyond ``theta`` keeps
+        large errors from dominating -- the same motivation as Wing Loss
+        (Feng et al. 2018) for direct coordinate regression, adapted here to
+        heatmaps by letting the exponent itself depend on the target value.
+        """
+        omega, theta, epsilon, alpha = self.awing_omega, self.awing_theta, self.awing_epsilon, self.awing_alpha
+        delta = (target - prediction).abs()
+        exponent = alpha - target
+        base = theta / epsilon
+        A = omega * (1.0 / (1.0 + base ** exponent)) * exponent * base ** (exponent - 1) / epsilon
+        C = theta * A - omega * torch.log1p(base ** exponent)
+        return torch.where(
+            delta < theta,
+            omega * torch.log1p((delta / epsilon) ** exponent),
+            A * delta - C,
+        )
+
+    def _heatmap_term(self, heatmap_logits, heatmap_target, valid, awing_weight=None):
+        """Adaptive Wing Loss (see ``_adaptive_wing``), optionally scaled by
+        AWing's own Weighted Loss Map (``awing_weight``, see
+        ``render_awing_weight_map``): a small dilated region around each
+        true peak gets extra weight (paper default 10x + 1), sharpening
+        precision there instead of leaving every pixel weighted equally.
+
+        A Gaussian keypoint blob (sigma a few px) covers under 1% of pixels
+        on a 128x512 grid. Plain per-pixel MSE averages over all pixels, so
+        a network minimizes it almost entirely by getting the background
+        right -- the tiny foreground region barely contributes gradient,
+        and the model can collapse to a fixed, input-independent peak
+        location (exploiting positional leakage from zero-padding) while
+        still reporting a very low loss.
+        """
+        prediction = torch.sigmoid(heatmap_logits).clamp(1e-4, 1 - 1e-4)
+        loss = self._adaptive_wing(prediction, heatmap_target)
+        if awing_weight is not None:
+            loss = loss * awing_weight
+        if valid is not None:
+            loss = loss * valid
+            denominator = valid.sum().clamp_min(1.0)
+        else:
+            denominator = float(heatmap_target.shape[0] * heatmap_target.shape[-2] * heatmap_target.shape[-1])
+        # Per-channel, not lumped together: each channel normalized by the
+        # same pixel count, then combined with channel_weights -- otherwise
+        # a channel that's positive less often (junction) simply contributes
+        # less total gradient over an epoch with no way to compensate.
+        per_channel_loss = loss.sum(dim=(0, 2, 3)) / denominator
+        channel_weights = per_channel_loss.new_tensor(self.channel_weights)
+        return (per_channel_loss * channel_weights).sum() / channel_weights.sum()
+
+    def forward(self, model_output, target, valid=None, presence_target=None, awing_weight=None):
+        if presence_target is None:
+            raise ValueError("HeatmapPresenceLoss requires presence_target")
+        heatmap_logits, presence_logits = model_output
+
+        if isinstance(heatmap_logits, (tuple, list)):
+            weights = self.deep_supervision_weights[: len(heatmap_logits)]
+            active = [(weight, logits) for weight, logits in zip(weights, heatmap_logits) if weight > 0]
+            heatmap_loss = sum(
+                weight * self._heatmap_term(logits, target, valid, awing_weight) for weight, logits in active
+            ) / sum(weight for weight, _ in active)
+        else:
+            heatmap_loss = self._heatmap_term(heatmap_logits, target, valid, awing_weight)
+
+        presence_loss = functional.binary_cross_entropy_with_logits(presence_logits, presence_target)
+        total = self.heatmap_weight * heatmap_loss + self.presence_weight * presence_loss
+
+        with torch.no_grad():
+            predicted_presence = (torch.sigmoid(presence_logits) >= 0.5).float()
+            presence_accuracy = (predicted_presence == presence_target).float().mean()
+
+        return total, {
+            "loss": total.detach(),
+            "heatmap_loss": heatmap_loss.detach(),
+            "presence_loss": presence_loss.detach(),
+            "presence_accuracy": presence_accuracy,
+        }
+
+
+class SegmentationAuxiliaryLoss(nn.Module):
+    """Lightweight multilabel BCE+Dice loss for auxiliary tool-segmentation
+    supervision (see ``TipJunctionSegmentationConvNeXtUNet``).
+
+    Deliberately much simpler than ``MultilabelSegmentationLoss`` (no tool
+    identity/union/separation/clDice terms) -- this exists purely as a
+    scaffold to push the shared encoder/decoder toward representing each
+    tool's exact shape, not as a standalone segmentation objective with its
+    own tuned deployment behavior.
+    """
+
+    def __init__(
+        self, *, bce_weight: float = 1.0, dice_weight: float = 1.0,
+        deep_supervision_weights: tuple[float, ...] = (1.0, 0.4, 0.3, 0.2, 0.1),
+    ) -> None:
+        super().__init__()
+        self.bce_weight = float(bce_weight)
+        self.dice_weight = float(dice_weight)
+        self.deep_supervision_weights = tuple(map(float, deep_supervision_weights))
+
+    def _term(self, logits, target, valid):
+        bce = functional.binary_cross_entropy_with_logits(logits, target, reduction="none")
+        probability = torch.sigmoid(logits)
+        intersection = probability * target
+        union_terms = probability + target
+        if valid is not None:
+            bce = bce * valid
+            intersection = intersection * valid
+            union_terms = union_terms * valid
+            denominator = valid.sum().clamp_min(1.0) * target.shape[1]
+        else:
+            denominator = target.numel()
+        bce_loss = bce.sum() / denominator
+        dice_per_class = 1.0 - (2.0 * intersection.sum(dim=(0, 2, 3)) + 1.0) / (
+            union_terms.sum(dim=(0, 2, 3)) + 1.0
+        )
+        return self.bce_weight * bce_loss + self.dice_weight * dice_per_class.mean()
+
+    def forward(self, logits, target, valid=None):
+        if isinstance(logits, (tuple, list)):
+            weights = self.deep_supervision_weights[: len(logits)]
+            active = [(weight, item) for weight, item in zip(weights, logits) if weight > 0]
+            loss = sum(weight * self._term(item, target, valid) for weight, item in active) / sum(
+                weight for weight, _ in active
+            )
+        else:
+            loss = self._term(logits, target, valid)
+        return loss, {"segmentation_loss": loss.detach()}

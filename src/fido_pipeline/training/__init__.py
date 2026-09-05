@@ -13,7 +13,10 @@ from .datasets import (
     InMemoryNativeOCTProjectionDataset, TipZoomCropd,
     InMemoryOCTProjectionDataset, OCTSegmentationDataset,
 )
-from .losses import ExclusiveClassSegmentationLoss, MultilabelSegmentationLoss
+from .losses import (
+    ExclusiveClassSegmentationLoss, HeatmapPresenceLoss, MultilabelSegmentationLoss,
+    SegmentationAuxiliaryLoss,
+)
 from .tool_consistency import ToolConsistencyDiagnostics, ToolObjectConsistencyPostprocessor
 from .segmentation_inference import SegmentationInferenceEngine, SegmentationPrediction
 from .augmentation_analysis import TrainingAugmentationAnalyzer
@@ -53,6 +56,10 @@ from .splits import (
     hybrid_scenario_train_validation_test_split,
 )
 from .targets import OCTTarget, OCTTargetGenerator, OCTTargetStore
+from .tool_keypoints import (
+    CHANNEL_NAMES, ToolKeypointDataset, build_target,
+    load_tool_keypoint_records, render_gaussian_heatmap,
+)
 from .trainer import SegmentationTrainer, TrainerConfiguration
 from .visualization import OCTTargetVisualizer
 
@@ -94,4 +101,6 @@ __all__ = [
     "fraction_train_validation_split",
     "grouped_scenario_train_validation_test_split",
     "hybrid_scenario_train_validation_test_split",
+    "HeatmapPresenceLoss", "SegmentationAuxiliaryLoss", "ToolKeypointDataset", "load_tool_keypoint_records",
+    "render_gaussian_heatmap", "build_target", "CHANNEL_NAMES",
 ]

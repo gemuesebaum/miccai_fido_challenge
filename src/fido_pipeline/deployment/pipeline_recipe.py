@@ -29,7 +29,7 @@ in refiner (``NoRefinement`` vs the shared Dice refiner).
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -70,6 +70,18 @@ class SegmenterSpec:
 
 
 @dataclass
+class SegmenterEnsembleSpec:
+    """Probability-mean ensemble occupying one specialist slot."""
+
+    members: Sequence[SegmenterSpec]
+
+    def __post_init__(self) -> None:
+        self.members = tuple(self.members)
+        if len(self.members) < 2:
+            raise ValueError("a segmenter ensemble requires at least two members")
+
+
+@dataclass
 class FidoPipelineRecipe:
     """Every step of the segmentation -> mask provider -> registration
     pipeline as one inspectable, editable object."""
@@ -77,10 +89,10 @@ class FidoPipelineRecipe:
     name: str
 
     # === 1. Segmentation / mask provider step -- one spec per category ===
-    cf_vessel_ilm: SegmenterSpec
-    cf_tools: SegmenterSpec
-    oct_vessel_ilm: SegmenterSpec
-    oct_tools: SegmenterSpec
+    cf_vessel_ilm: SegmenterSpec | SegmenterEnsembleSpec
+    cf_tools: SegmenterSpec | SegmenterEnsembleSpec
+    oct_vessel_ilm: SegmenterSpec | SegmenterEnsembleSpec
+    oct_tools: SegmenterSpec | SegmenterEnsembleSpec
 
     # === 2. Registration decision tree -- one fully pre-built branch per
     # scenario. Each branch's own ``.pipeline.recipe`` names its mask
@@ -128,16 +140,18 @@ class FidoPipelineRecipe:
                 "endoilluminator": "endoilluminator", "cannula": "cannula",
             },
         })
-        for spec in (self.cf_vessel_ilm, self.cf_tools):
-            builder.add_fundus(
-                resolve_checkpoint(spec.run, spec.checkpoint),
-                architecture=spec.architecture, threshold=spec.threshold,
-            )
-        for spec in (self.oct_vessel_ilm, self.oct_tools):
-            builder.add_oct(
-                resolve_checkpoint(spec.run, spec.checkpoint),
-                architecture=spec.architecture, threshold=spec.threshold,
-            )
+        for slot in (self.cf_vessel_ilm, self.cf_tools):
+            for spec in self._members(slot):
+                builder.add_fundus(
+                    resolve_checkpoint(spec.run, spec.checkpoint),
+                    architecture=spec.architecture, threshold=spec.threshold,
+                )
+        for slot in (self.oct_vessel_ilm, self.oct_tools):
+            for spec in self._members(slot):
+                builder.add_oct(
+                    resolve_checkpoint(spec.run, spec.checkpoint),
+                    architecture=spec.architecture, threshold=spec.threshold,
+                )
         factory = SubmissionPipelineFactory(roma_repository=self.roma_repository, device=self.device)
         return factory.providers_from_bundle(builder.build())
 
@@ -165,9 +179,21 @@ class FidoPipelineRecipe:
             registration_pipeline=registration,
         )
 
+    @staticmethod
+    def _members(
+        slot: SegmenterSpec | SegmenterEnsembleSpec,
+    ) -> tuple[SegmenterSpec, ...]:
+        return slot.members if isinstance(slot, SegmenterEnsembleSpec) else (slot,)
+
 
 def default_registration_branches(
-    *, roma_repository: str | Path, device: str = "auto",
+    *, roma_repository: str | Path, device: str = "auto", matcher=None,
+    dice_learning_rate: float = 0.32754202294095824,
+    dice_iterations: int = 320,
+    dice_regularization: float = 1.1968164986297455e-6,
+    dice_early_stopping_patience: int = 30,
+    tool_guided_crop_size: int = 512,
+    tool_only_crop_size: int = 256,
 ) -> tuple[
     MultiToolPairedVesselBranch, MultiToolPairedBranch,
     MultiToolAmbiguousVesselBranch, MultiToolAmbiguousBranch,
@@ -191,7 +217,7 @@ def default_registration_branches(
 
     representation = SemanticColorRepresentation(threshold=0.5, moving_shape=(512, 512), soft=False)
     augmentation = GeometricTestTimeAugmentation(rotations_degrees=(0, 90, 180, 270))
-    matcher = RoMaV2Matcher(
+    matcher = matcher or RoMaV2Matcher(
         repository=roma_repository, setting="turbo", num_correspondences=2_000, balanced_sampling=True,
     )
     homography_estimator = OpenCVHomographyEstimator(
@@ -222,20 +248,23 @@ def default_registration_branches(
     dice_refiner = ClassAwareDiceRefiner(
         moving_shape=(512, 512),
         class_weights={"vessels": 7.32038031528287, "forceps": 1.0, "endoilluminator": 0.5, "cannula": 0.5},
-        iterations=320, learning_rate=0.32754202294095824, optimization_shape=(512, 512),
-        device=resolved_device, regularization=1.1968164986297455e-6, early_stopping_patience=30,
+        iterations=dice_iterations, learning_rate=dice_learning_rate, optimization_shape=(512, 512),
+        device=resolved_device, regularization=dice_regularization,
+        early_stopping_patience=dice_early_stopping_patience,
     )
     no_refinement = NoRefinement()
 
-    tool_guided_cropper = FundusToolTipCropper((512, 512), threshold=0.5)
+    tool_guided_shape = (int(tool_guided_crop_size),) * 2
+    tool_only_shape = (int(tool_only_crop_size),) * 2
+    tool_guided_cropper = FundusToolTipCropper(tool_guided_shape, threshold=0.5)
     tool_ilm_cropper = FundusToolTipCropper(
-        (512, 512), threshold=0.5, must_contain_classes=("ilm",), contain_margin_px=24,
+        tool_guided_shape, threshold=0.5, must_contain_classes=("ilm",), contain_margin_px=24,
     )
-    tool_only_cropper = FundusToolTipCropper((256, 256), threshold=0.5)
+    tool_only_cropper = FundusToolTipCropper(tool_only_shape, threshold=0.5)
     # multi_tool_paired*: >=2 tool components overall, but a forceps/cannula
     # pair is still resolvable 1:1 -- crop on that pair anyway (see
     # RegistrationBranch.tip_class / _paired_tool_class in adaptive.py).
-    multi_tool_paired_cropper = FundusToolTipCropper((512, 512), threshold=0.5)
+    multi_tool_paired_cropper = FundusToolTipCropper(tool_guided_shape, threshold=0.5)
 
     def provider(cropper: FundusToolTipCropper | None) -> RoMaTestTimeAugmentationProvider:
         return RoMaTestTimeAugmentationProvider(
@@ -301,8 +330,11 @@ def default_registration_branches(
 
 
 def default_fido_pipeline_recipe(
-    name: str, *, cf_vessel_ilm: SegmenterSpec, cf_tools: SegmenterSpec,
-    oct_vessel_ilm: SegmenterSpec, oct_tools: SegmenterSpec,
+    name: str, *,
+    cf_vessel_ilm: SegmenterSpec | SegmenterEnsembleSpec,
+    cf_tools: SegmenterSpec | SegmenterEnsembleSpec,
+    oct_vessel_ilm: SegmenterSpec | SegmenterEnsembleSpec,
+    oct_tools: SegmenterSpec | SegmenterEnsembleSpec,
     roma_repository: str | Path = Path("external/romav2"), device: str = "auto",
     **overrides,
 ) -> FidoPipelineRecipe:
