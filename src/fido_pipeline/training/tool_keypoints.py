@@ -126,43 +126,75 @@ class ToolKeypointDataset(Dataset):
     def __init__(
         self, raw_root: str | Path, records: dict[str, dict], case_ids,
         *, modality: str, sigma: float, projection_cache: str | Path | None = None,
-        semantic_mask_cache: str | Path | None = None,
+        semantic_mask_cache: str | Path | None = None, input_source: str = "image",
+        predicted_mask_cache: str | Path | None = None, predicted_mask_probability: float = 0.0,
     ) -> None:
         if modality not in ("cf", "oct"):
             raise ValueError("modality must be 'cf' or 'oct'")
-        if modality == "oct" and projection_cache is None:
-            raise ValueError("modality='oct' requires projection_cache")
+        if input_source not in ("image", "mask"):
+            raise ValueError("input_source must be 'image' or 'mask'")
+        if input_source == "image" and modality == "oct" and projection_cache is None:
+            raise ValueError("modality='oct', input_source='image' requires projection_cache")
+        if input_source == "mask" and semantic_mask_cache is None:
+            raise ValueError("input_source='mask' requires semantic_mask_cache")
+        if predicted_mask_cache is not None and input_source != "mask":
+            raise ValueError("predicted_mask_cache only applies when input_source='mask'")
+        if not 0.0 <= predicted_mask_probability <= 1.0:
+            raise ValueError("predicted_mask_probability must be in [0, 1]")
         self.raw_root = Path(raw_root)
         self.modality = modality
+        self.input_source = input_source
         self.sigma = float(sigma)
         self.records = records
         self.projection_cache = None if projection_cache is None else Path(projection_cache)
         self.fido_dataset = FidoDataset(self.raw_root)
+        self.predicted_mask_probability = float(predicted_mask_probability)
+
+        def load_segmentation_cache(root: str | Path):
+            filename = "fundus_masks.npz" if modality == "cf" else "oct_masks.npz"
+            cache = SemanticMaskCache.load(Path(root) / filename)
+            missing = [name for name in SEGMENTATION_CLASSES if name not in cache.class_names]
+            if missing:
+                raise ValueError(f"{root} is missing classes: {missing}")
+            index = {cid: i for i, cid in enumerate(cache.case_ids)}
+            class_indices = [cache.class_names.index(name) for name in SEGMENTATION_CLASSES]
+            return index, class_indices, cache.masks
 
         self._segmentation_index: dict[str, int] | None = None
         self._segmentation_masks = None
         self._segmentation_class_indices: list[int] | None = None
         if semantic_mask_cache is not None:
-            filename = "fundus_masks.npz" if modality == "cf" else "oct_masks.npz"
-            cache = SemanticMaskCache.load(Path(semantic_mask_cache) / filename)
-            missing = [name for name in SEGMENTATION_CLASSES if name not in cache.class_names]
-            if missing:
-                raise ValueError(f"semantic_mask_cache is missing classes: {missing}")
-            self._segmentation_index = {cid: i for i, cid in enumerate(cache.case_ids)}
-            self._segmentation_class_indices = [
-                cache.class_names.index(name) for name in SEGMENTATION_CLASSES
-            ]
-            self._segmentation_masks = cache.masks
+            self._segmentation_index, self._segmentation_class_indices, self._segmentation_masks = (
+                load_segmentation_cache(semantic_mask_cache)
+            )
+
+        # Optional second (predicted) cache -- same GT-vs-predicted mixing
+        # this whole mask-input redesign exists to close: training only on
+        # clean GT masks never shows the model the noisier masks it will
+        # actually be fed at deployment. `predicted_mask_probability` decides,
+        # per __getitem__ call, which source a given draw uses; presence/
+        # heatmap targets always come from tool_keypoints_v1 either way, only
+        # the input mask itself changes.
+        self._predicted_segmentation_index: dict[str, int] | None = None
+        self._predicted_segmentation_masks = None
+        self._predicted_segmentation_class_indices: list[int] | None = None
+        if predicted_mask_cache is not None:
+            (
+                self._predicted_segmentation_index, self._predicted_segmentation_class_indices,
+                self._predicted_segmentation_masks,
+            ) = load_segmentation_cache(predicted_mask_cache)
 
         candidate_ids = [
             case_id for case_id in case_ids
             if case_id in records
             and any(modality in sides for sides in records[case_id]["tools"].values())
             and (self._segmentation_index is None or case_id in self._segmentation_index)
+            and (self._predicted_segmentation_index is None or case_id in self._predicted_segmentation_index)
         ]
-        self.case_ids = [
-            case_id for case_id in candidate_ids if self._input_path(case_id).is_file()
-        ]
+        self.case_ids = (
+            candidate_ids if self.input_source == "mask"
+            else [case_id for case_id in candidate_ids if self._input_path(case_id).is_file()]
+        )
 
     def __len__(self) -> int:
         return len(self.case_ids)
@@ -197,15 +229,36 @@ class ToolKeypointDataset(Dataset):
         # segmentation masks).
         return channels.astype(np.float32)
 
-    def _load_segmentation(self, case_id: str) -> np.ndarray:
-        index = self._segmentation_index[case_id]
-        mask = self._segmentation_masks[index][self._segmentation_class_indices]
+    def _load_segmentation(self, case_id: str, *, predicted: bool = False) -> np.ndarray:
+        index_map = self._predicted_segmentation_index if predicted else self._segmentation_index
+        masks = self._predicted_segmentation_masks if predicted else self._segmentation_masks
+        class_indices = self._predicted_segmentation_class_indices if predicted else self._segmentation_class_indices
+        mask = masks[index_map[case_id]][class_indices]
         return mask.astype(np.float32)
+
+    def _load_mask_input(self, case_id: str) -> np.ndarray:
+        """(forceps, cannula, union) -- a 3rd "any tool" channel so this
+        slots into the same 3-channel ConvNeXt stem as the photometric
+        input, with no architecture changes needed.
+
+        Draws from the predicted-mask cache with probability
+        ``predicted_mask_probability`` (0.0 by default -- pure GT, exactly
+        the prior behavior) when one was configured, else always GT."""
+        use_predicted = (
+            self._predicted_segmentation_index is not None
+            and np.random.random() < self.predicted_mask_probability
+        )
+        per_class = self._load_segmentation(case_id, predicted=use_predicted)
+        union = per_class.max(axis=0, keepdims=True)
+        return np.concatenate([per_class, union], axis=0)
 
     def __getitem__(self, index: int) -> dict:
         case_id = self.case_ids[index]
         record = self.records[case_id]
-        image = self._load_cf(case_id) if self.modality == "cf" else self._load_oct(case_id)
+        if self.input_source == "mask":
+            image = self._load_mask_input(case_id)
+        else:
+            image = self._load_cf(case_id) if self.modality == "cf" else self._load_oct(case_id)
 
         shape = image.shape[-2:]
         tool_entries = {

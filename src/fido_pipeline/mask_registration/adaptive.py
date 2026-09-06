@@ -871,8 +871,16 @@ class RegistrationTraceVisualizer:
         if result is not None:
             match_pair = trace.matching_pair or pair
             match_indices = tuple(match_pair.active_class_indices)
-            match_fixed = match_pair.fixed[list(match_indices)].max(axis=0)
-            match_moving = match_pair.moving[list(match_indices)].max(axis=0)
+            # Same fallback as `active` above, for the same reason: a
+            # branch like generic_tool_fallback (fixed/moving disagree on
+            # tool identity, by definition) can legitimately have no
+            # consistent active class for its matching pair.
+            if match_indices:
+                match_fixed = match_pair.fixed[list(match_indices)].max(axis=0)
+                match_moving = match_pair.moving[list(match_indices)].max(axis=0)
+            else:
+                match_fixed = match_pair.fixed.max(axis=0)
+                match_moving = match_pair.moving.max(axis=0)
             self._matches(axes[1, 0], match_fixed, match_moving, result.correspondences, maximum_matches, "Raw RoMa")
             self._matches(axes[1, 1], match_fixed, match_moving, result.filtered_correspondences, maximum_matches, "Filtered RoMa")
             self._warp_panel(axes[1, 2], fixed, moving, result)

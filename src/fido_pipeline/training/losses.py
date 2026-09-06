@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import numpy as np
 import torch
-from scipy.ndimage import distance_transform_edt
 from torch import nn
 from torch.nn import functional as functional
 
@@ -93,6 +92,14 @@ def _signed_distance_map(mask: torch.Tensor) -> torch.Tensor:
     distance information, so it can't tell "1 pixel over the line" from "50
     pixels over the line" the way a true signed distance field can.
     """
+    # Lazy import: scipy is a training-only dependency (pyproject.toml's
+    # "training" extra), not part of the deployed submission's
+    # requirements.txt -- a module-level import here previously broke
+    # Codabench ingestion, since fido_pipeline.deployment.factory imports
+    # fido_pipeline.training transitively even though inference never
+    # calls this function.
+    from scipy.ndimage import distance_transform_edt
+
     device = mask.device
     array = mask.detach().cpu().numpy().astype(bool)
     signed = np.empty(array.shape, dtype=np.float32)
@@ -123,6 +130,8 @@ def _thinness_weight_map(mask: torch.Tensor, *, cap_px: float = 6.0) -> torch.Te
     the boundary (a shaft/tip only 1-2px wide) gets full weight. Returns
     zeros where the mask is empty.
     """
+    from scipy.ndimage import distance_transform_edt  # lazy -- see _signed_distance_map
+
     if not bool(mask.any()):
         return torch.zeros_like(mask, dtype=torch.float32)
     mask_np = mask.detach().cpu().numpy().astype(bool)
@@ -890,3 +899,41 @@ class SegmentationAuxiliaryLoss(nn.Module):
         else:
             loss = self._term(logits, target, valid)
         return loss, {"segmentation_loss": loss.detach()}
+
+
+class TipCropRefinementLoss(nn.Module):
+    """Binary tool-mask BCE+Dice (via ``SegmentationAuxiliaryLoss``) plus a
+    single presence BCE term, for ``TipCropRefinementConvNeXtUNet``.
+
+    Presence is weighted and reported separately from the mask term rather
+    than folded into it: an empty/off-target crop's mask loss is already
+    well-defined on its own (target = all-background, same BCE+Dice as any
+    other crop) and needs no special-casing, but presence is a distinct
+    whole-crop classification question the mask loss doesn't supervise
+    directly -- a correct all-background mask on a genuinely off-target
+    crop says nothing about whether the model itself recognizes the crop
+    as off-target, which is exactly the signal the splice-gate downstream
+    needs.
+    """
+
+    def __init__(
+        self, *, mask_bce_weight: float = 1.0, mask_dice_weight: float = 1.0,
+        presence_weight: float = 0.5,
+        deep_supervision_weights: tuple[float, ...] = (1.0, 0.4, 0.3, 0.2, 0.1),
+    ) -> None:
+        super().__init__()
+        self.mask_loss = SegmentationAuxiliaryLoss(
+            bce_weight=mask_bce_weight, dice_weight=mask_dice_weight,
+            deep_supervision_weights=deep_supervision_weights,
+        )
+        self.presence_weight = float(presence_weight)
+
+    def forward(self, output, mask_target, presence_target, valid=None):
+        mask_logits, presence_logits = output
+        mask_loss, metrics = self.mask_loss(mask_logits, mask_target, valid)
+        presence_loss = functional.binary_cross_entropy_with_logits(
+            presence_logits.squeeze(-1), presence_target,
+        )
+        total = mask_loss + self.presence_weight * presence_loss
+        metrics = {**metrics, "presence_loss": presence_loss.detach(), "loss": total.detach()}
+        return total, metrics

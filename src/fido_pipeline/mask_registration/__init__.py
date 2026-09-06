@@ -17,7 +17,8 @@ from .correspondence import (
 )
 from .filters import (
     CorrespondenceFilterChain, PassThroughCorrespondenceFilter,
-    SemanticEndpointEvidenceFilter, TopFractionCorrespondenceFilter,
+    SemanticEndpointEvidenceFilter, SphereExclusionCorrespondenceFilter,
+    TopFractionCorrespondenceFilter,
 )
 from .gating import FinalDiceCandidateSelector, NeverFallback, QualityThresholdFallback
 from .models import (

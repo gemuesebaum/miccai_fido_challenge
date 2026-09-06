@@ -164,3 +164,111 @@ class SemanticEndpointEvidenceFilter(CorrespondenceFilter):
         if len(valid_indices):
             result[valid_indices] = masks[:, y[valid_indices], x[valid_indices]].T
         return result
+
+
+class SphereExclusionCorrespondenceFilter(CorrespondenceFilter):
+    """Confidence-prioritized spatial thinning via sphere exclusion.
+
+    Processes correspondences in descending-confidence order and greedily
+    keeps a point unless it falls within ``radius_px`` of an
+    already-kept point -- so the highest-confidence point in any local
+    cluster always survives, and only near-duplicates of already-kept
+    points get dropped. Unlike ``TopFractionCorrespondenceFilter`` (a plain
+    top-N truncation), this explicitly favors spatial diversity: RoMa's
+    dense correspondences within a tight tool crop are often heavily
+    clustered on one edge, and top-N-by-confidence alone can keep N
+    near-duplicates of the same point rather than a well-spread set.
+
+    The radius itself is not a fixed parameter -- it is searched
+    (exponential bracketing then binary search) for the *smallest* radius
+    whose resulting selection is <= ``max_points``, so as little diversity
+    as necessary is sacrificed to hit the budget rather than an arbitrary
+    fixed exclusion distance.
+
+    Exploratory, purpose-built for the tool_only/generic_tool_fallback
+    correspondence chain -- fitting a similarity transform there is only
+    4 DOF (rotation + uniform scale + translation), so it needs only a
+    handful of well-distributed points, and a smaller, cleaner input may
+    make the robust estimator's job easier than handing it hundreds of
+    correlated points. Not wired into any default branch; opt in
+    explicitly per experiment.
+    """
+
+    def __init__(
+        self, *, max_points: int = 60, minimum_count: int = 4,
+        initial_radius_px: float = 2.0, maximum_radius_px: float = 2048.0,
+        radius_tolerance_px: float = 1.0,
+    ) -> None:
+        if max_points < minimum_count or minimum_count < 2:
+            raise ValueError("max_points must be >= minimum_count >= 2")
+        self.max_points = int(max_points)
+        self.minimum_count = int(minimum_count)
+        self.initial_radius_px = float(initial_radius_px)
+        self.maximum_radius_px = float(maximum_radius_px)
+        self.radius_tolerance_px = float(radius_tolerance_px)
+
+    @staticmethod
+    def _select(points: np.ndarray, order: np.ndarray, radius: float) -> list[int]:
+        """Greedy sphere exclusion over ``order`` (descending-confidence
+        indices into ``points``); returns the kept indices, in that order."""
+        selected: list[int] = []
+        selected_points = np.empty((0, 2), dtype=points.dtype)
+        for index in order:
+            point = points[index]
+            if selected_points.shape[0] and radius > 0:
+                if np.hypot(*(selected_points - point).T).min() < radius:
+                    continue
+            selected.append(int(index))
+            selected_points = np.vstack([selected_points, point])
+        return selected
+
+    def filter(self, correspondences: MatchResult) -> MatchResult:
+        confidence = np.asarray(correspondences.confidence).reshape(-1)
+        valid = np.flatnonzero(
+            np.isfinite(confidence)
+            & np.isfinite(correspondences.points_fixed).all(axis=1)
+            & np.isfinite(correspondences.points_moving).all(axis=1)
+        )
+        if len(valid) <= self.max_points:
+            return correspondences
+        order = valid[np.argsort(-confidence[valid], kind="stable")]
+        points = np.asarray(correspondences.points_fixed, dtype=np.float64)
+
+        low, high = 0.0, self.initial_radius_px
+        while len(self._select(points, order, high)) > self.max_points:
+            high *= 2.0
+            if high >= self.maximum_radius_px:
+                high = self.maximum_radius_px
+                break
+        for _ in range(40):
+            if high - low < self.radius_tolerance_px:
+                break
+            mid = (low + high) / 2.0
+            if len(self._select(points, order, mid)) <= self.max_points:
+                high = mid
+            else:
+                low = mid
+
+        selection = self._select(points, order, high)
+        if len(selection) < self.minimum_count:
+            # Exclusion overshot (pathologically tight point cloud even at
+            # the radius cap) -- fall back to plain top-confidence so the
+            # downstream estimator still gets its required minimum.
+            selection = list(order[: max(self.minimum_count, self.max_points)])
+        keep = np.array(selection[: self.max_points], dtype=np.int64)
+        return MatchResult(
+            points_fixed=np.ascontiguousarray(correspondences.points_fixed[keep]),
+            points_moving=np.ascontiguousarray(correspondences.points_moving[keep]),
+            confidence=np.ascontiguousarray(confidence[keep], dtype=np.float32),
+            method=f"{correspondences.method}_sphere_exclusion_n{self.max_points}",
+            runtime_ms=correspondences.runtime_ms,
+            diagnostics={
+                **correspondences.diagnostics,
+                "sphere_exclusion_filter": {
+                    "max_points": self.max_points,
+                    "pre_filter_count": len(confidence),
+                    "retained_count": len(keep),
+                    "achieved_radius_px": float(high),
+                },
+            },
+        )

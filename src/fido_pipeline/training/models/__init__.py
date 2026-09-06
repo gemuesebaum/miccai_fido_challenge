@@ -2,8 +2,8 @@ from .convnext_unet import (
     ConvNeXtUNet, FundusConvNeXtUNet, FundusHighResolutionConvNeXtUNet,
     FundusHighResolutionToolUnionConvNeXtUNet,
     FundusHighResolutionToolExtentConvNeXtUNet,
-    OCTEnfaceConvNeXtUNet, TipJunctionHeatmapConvNeXtUNet,
-    TipJunctionSegmentationConvNeXtUNet,
+    OCTEnfaceConvNeXtUNet, TipCropRefinementConvNeXtUNet, TipJunctionHeatmapConvNeXtUNet,
+    TipJunctionSegmentationConvNeXtUNet, TipOnlyHeatmapConvNeXtUNet,
 )
 from .fsg_net import FSGNet
 from .oct import FixedProjectionBank, OCTHybridConvNeXtUNet, OCTProjectionConvNeXtUNet
@@ -18,8 +18,8 @@ __all__ = [
     "FundusHighResolutionConvNeXtUNet",
     "FundusHighResolutionToolUnionConvNeXtUNet",
     "FundusHighResolutionToolExtentConvNeXtUNet", "FSGNet",
-    "OCTEnfaceConvNeXtUNet", "TipJunctionHeatmapConvNeXtUNet",
-    "TipJunctionSegmentationConvNeXtUNet",
+    "OCTEnfaceConvNeXtUNet", "TipCropRefinementConvNeXtUNet", "TipJunctionHeatmapConvNeXtUNet",
+    "TipJunctionSegmentationConvNeXtUNet", "TipOnlyHeatmapConvNeXtUNet",
     "OCTHybridConvNeXtUNet", "OCTProjectionConvNeXtUNet",
     "FundusNNUNetV2", "FundusNNUNetV2ClassRefine",
     "FundusNNUNetV2VesselRest", "FundusNNUNetV2ToolExtent",

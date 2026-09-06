@@ -77,6 +77,7 @@ class SubmissionPipelineFactory:
         # ProbabilityPostprocessor; keep_largest_component layers onto either.
         postprocessing = configuration.get("postprocessing", "object_consistency")
         keep_largest_component = bool(configuration.get("keep_largest_component", False))
+        tool_union_threshold = float(configuration.get("tool_union_threshold", .5))
         fundus = self._provider(
             bundle["fundus_models"], preprocessor=FundusPreprocessor(),
             output_classes=output_classes,
@@ -85,6 +86,7 @@ class SubmissionPipelineFactory:
             source_to_mask=None,
             tta=configuration.get("fundus_tta", "none"),
             postprocessing=postprocessing, keep_largest_component=keep_largest_component,
+            tool_union_threshold=tool_union_threshold,
         )
         oct_shape = tuple(configuration.get("oct_mask_shape", (512, 512)))
         oct_models = bundle["oct_models"]
@@ -99,6 +101,7 @@ class SubmissionPipelineFactory:
             source_to_mask=self._normalized_oct_to_mask,
             tta=configuration.get("oct_tta", "none"),
             postprocessing=postprocessing, keep_largest_component=keep_largest_component,
+            tool_union_threshold=tool_union_threshold,
         )
         return fundus, oct_provider
 
@@ -117,6 +120,12 @@ class SubmissionPipelineFactory:
 
             branches = default_registration_branches(
                 roma_repository=self.roma_repository, device=self.device,
+                dice_learning_rate=float(adaptive.get("dice_learning_rate", 0.32754202294095824)),
+                dice_iterations=int(adaptive.get("dice_iterations", 320)),
+                dice_regularization=float(adaptive.get("dice_regularization", 1.1968164986297455e-6)),
+                dice_early_stopping_patience=int(adaptive.get("dice_early_stopping_patience", 30)),
+                tool_guided_crop_size=int(adaptive.get("tool_guided_crop_size", 512)),
+                tool_only_crop_size=int(adaptive.get("tool_only_crop_size", 256)),
             )
             registration = RuleBasedMaskRegistrationPipeline(
                 VesselFirstRegistrationPolicy((*branches, FailureBranch())),
@@ -145,6 +154,7 @@ class SubmissionPipelineFactory:
         self, model_specs, *, preprocessor, output_classes, output_shape,
         class_mapping, source_to_mask, tta,
         postprocessing="object_consistency", keep_largest_component=False,
+        tool_union_threshold=.5,
     ):
         groups: dict[tuple[str, ...], list[dict]] = {}
         for specification in model_specs:
@@ -155,6 +165,7 @@ class SubmissionPipelineFactory:
                 output_classes=output_classes, output_shape=output_shape,
                 class_mapping=class_mapping, source_to_mask=source_to_mask, tta=tta,
                 postprocessing=postprocessing, keep_largest_component=keep_largest_component,
+                tool_union_threshold=tool_union_threshold,
             )
         specialists = []
         for names, specifications in groups.items():
@@ -167,6 +178,7 @@ class SubmissionPipelineFactory:
                 output_classes=output_classes, output_shape=output_shape,
                 class_mapping=mapping, source_to_mask=source_to_mask, tta=tta,
                 postprocessing=postprocessing, keep_largest_component=keep_largest_component,
+                tool_union_threshold=tool_union_threshold,
             ))
         return CompositeMaskProvider(specialists)
 
@@ -174,6 +186,7 @@ class SubmissionPipelineFactory:
         self, model_specs, *, preprocessor, output_classes, output_shape,
         class_mapping, source_to_mask, tta,
         postprocessing="object_consistency", keep_largest_component=False,
+        tool_union_threshold=.5,
     ):
         predictors = []
         class_names = None
@@ -241,6 +254,7 @@ class SubmissionPipelineFactory:
             exclusive_tool_classes=tool_classes,
             object_discovery_dilation_px=8,
             keep_largest_component=keep_largest_component,
+            tool_union_threshold=tool_union_threshold,
             # None (object_consistency) lets SemanticMaskProvider build its
             # default ToolConsistencyProbabilityPostprocessor when tool
             # classes are present -- explicit Passthrough overrides that.

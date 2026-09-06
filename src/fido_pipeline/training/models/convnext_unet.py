@@ -424,6 +424,18 @@ class TipJunctionHeatmapConvNeXtUNet(FundusHighResolutionConvNeXtUNet):
         return (heatmaps, auxiliary_2, auxiliary_4, auxiliary_8, auxiliary_16), presence_logits
 
 
+class TipOnlyHeatmapConvNeXtUNet(TipJunctionHeatmapConvNeXtUNet):
+    """``TipJunctionHeatmapConvNeXtUNet`` with a single (tip) heatmap channel.
+
+    Used for the tips-only ablation: identical architecture otherwise, so
+    ``HEATMAP_CHANNELS`` alone (read polymorphically by the parent's
+    ``__init__``, both for the heatmap head and for sizing the presence
+    head) is what changes.
+    """
+
+    HEATMAP_CHANNELS = 1
+
+
 class TipJunctionSegmentationConvNeXtUNet(TipJunctionHeatmapConvNeXtUNet):
     """TipJunctionHeatmapConvNeXtUNet plus an auxiliary tool-segmentation head.
 
@@ -503,3 +515,72 @@ class TipJunctionSegmentationConvNeXtUNet(TipJunctionHeatmapConvNeXtUNet):
             (segmentation, segmentation_auxiliary_2, segmentation_auxiliary_4,
              segmentation_auxiliary_8, segmentation_auxiliary_16),
         )
+
+
+class TipCropRefinementConvNeXtUNet(FundusHighResolutionConvNeXtUNet):
+    """Binary tool-vs-background mask + presence, for a small tip-anchored
+    crop rather than a full frame.
+
+    Unlike ``TipJunctionSegmentationConvNeXtUNet`` (mask is an auxiliary
+    scaffold for heatmap regression there), the mask IS the primary output
+    here -- there is no heatmap head at all. Tool identity is already
+    resolved by the upstream full-frame model before a crop is ever taken,
+    so this only ever predicts foreground-tool-vs-background within the
+    crop (1 output channel). The presence head answers "is a tip genuinely
+    in this crop" (as opposed to an empty or off-target crop from a wrong
+    upstream anchor) -- same whole-crop-question rationale as
+    ``TipJunctionHeatmapConvNeXtUNet``'s own presence head, reusing the
+    same bottleneck feature.
+
+    ``stem="patchify"`` (default) keeps the pretrained ConvNeXt stem fully
+    intact and relies only on the already-present additive
+    ``high_resolution_full``/``high_resolution_half`` raw-image branches
+    for detail; ``stem="soft"`` additionally replaces the pretrained
+    patchify layer with two stride-2 convs, feeding a genuine intermediate
+    activation into ``half_skip`` on top of that (see
+    ``FundusHighResolutionConvNeXtUNet`` and ``_SoftStem`` above). Both are
+    real, independently useful configurations of this one class -- compare
+    them empirically rather than picking one on theory.
+    """
+
+    MASK_CLASSES = 1
+
+    def __init__(
+        self, *, pretrained: bool = True, deep_supervision: bool = True,
+        backbone: str = "tiny", stem: str = "patchify",
+    ) -> None:
+        super().__init__(
+            self.MASK_CLASSES, pretrained=pretrained, deep_supervision=deep_supervision,
+            backbone=backbone, global_context=True, stem=stem,
+        )
+        bottleneck_channels = 768  # tiny/small share this width; see class docstring above
+        self.presence_head = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1), nn.Flatten(),
+            nn.Linear(bottleneck_channels, 64), nn.GELU(), nn.Linear(64, 1),
+        )
+
+    def forward(self, image):
+        output_shape = image.shape[-2:]
+        skips, full_skip, half_skip = self._encode(image)
+        presence_logits = self.presence_head(skips[3])
+        scale_16 = self.decoder3(skips[3], skips[2])
+        scale_8 = self.decoder2(scale_16, skips[1])
+        scale_4 = self.decoder1(scale_8, skips[0])
+        scale_2 = self.refine_half(scale_4, half_skip)
+        scale_1 = self.refine_full(scale_2, full_skip)
+        mask_logits = self._primary_logits(scale_1)
+        if not self.training or not self.deep_supervision:
+            return mask_logits, presence_logits
+        auxiliary_2 = functional.interpolate(
+            self.auxiliary_head_2(scale_2), size=output_shape, mode="bilinear", align_corners=False,
+        )
+        auxiliary_4 = functional.interpolate(
+            self.auxiliary_head_4(scale_4), size=output_shape, mode="bilinear", align_corners=False,
+        )
+        auxiliary_8 = functional.interpolate(
+            self.auxiliary_head_8(scale_8), size=output_shape, mode="bilinear", align_corners=False,
+        )
+        auxiliary_16 = functional.interpolate(
+            self.auxiliary_head_16(scale_16), size=output_shape, mode="bilinear", align_corners=False,
+        )
+        return (mask_logits, auxiliary_2, auxiliary_4, auxiliary_8, auxiliary_16), presence_logits

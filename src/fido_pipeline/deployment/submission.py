@@ -36,15 +36,23 @@ class FourSpecialistSubmission:
     fundus_tools: SpecialistRun | Sequence[SpecialistRun]
     oct_vessels: SpecialistRun | Sequence[SpecialistRun]
     oct_tools: SpecialistRun | Sequence[SpecialistRun]
-    threshold: float | None = None
+    threshold: float | dict[str, float] | None = None
+    tool_union_threshold: float = .5
     recipe: str = "hpo_winner_auc06740"
     adaptive_registration: dict = field(default_factory=lambda: {
         "enabled": True,
         "minimum_vessel_pixels": 100,
         "minimum_tool_pixels": 200,
         "tool_discovery_dilation_px": 50,
-        "tool_guided_crop_shape": [512, 512],
-        "tool_only_crop_shape": [256, 256],
+        # Matches default_registration_branches' own signature defaults
+        # (see pipeline_recipe.py) -- plain ints (square crops), not the
+        # [h, w] shape lists used elsewhere for bookkeeping only.
+        "tool_guided_crop_size": 512,
+        "tool_only_crop_size": 256,
+        "dice_learning_rate": 0.32754202294095824,
+        "dice_iterations": 320,
+        "dice_regularization": 1.1968164986297455e-6,
+        "dice_early_stopping_patience": 30,
         "verbose": False,
     })
 
@@ -73,6 +81,7 @@ class FidoSubmissionPreparer:
         configuration = {
             "registration_recipe": specification.recipe,
             "adaptive_registration": dict(specification.adaptive_registration),
+            "tool_union_threshold": specification.tool_union_threshold,
             "oct_class_mapping": {
                 "vessels": "vessels", "ilm": "ilm", "forceps": "forceps",
                 "endoilluminator": "endoilluminator", "cannula": "cannula",

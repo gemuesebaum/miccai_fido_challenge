@@ -38,14 +38,15 @@ class ToolConsistencyProbabilityPostprocessor(ProbabilityPostprocessor):
     def __init__(
         self, tool_indices: tuple[int, ...], *, object_consistency: bool = True,
         keep_largest_component: bool = False, discovery_dilation_radius_px: int = 8,
-        minimum_component_pixels: int = 8,
+        minimum_component_pixels: int = 8, foreground_threshold: float = .5,
     ) -> None:
         self.object_consistency = bool(object_consistency)
         self.keep_largest_component = bool(keep_largest_component)
         self.resolves_identity = bool(tool_indices) and self.object_consistency
         self._postprocessor = (
             ToolObjectConsistencyPostprocessor(
-                tool_indices, discovery_dilation_radius_px=discovery_dilation_radius_px,
+                tool_indices, foreground_threshold=foreground_threshold,
+                discovery_dilation_radius_px=discovery_dilation_radius_px,
                 minimum_component_pixels=minimum_component_pixels,
             ) if tool_indices else None
         )
@@ -144,6 +145,7 @@ class SemanticMaskProvider(MaskProvider):
         object_discovery_dilation_px: int = 8,
         object_consistency: bool = True,
         keep_largest_component: bool = False,
+        tool_union_threshold: float = .5,
         postprocessor: ProbabilityPostprocessor | None = None,
         source_to_mask=None,
     ) -> None:
@@ -178,6 +180,7 @@ class SemanticMaskProvider(MaskProvider):
                 self._tool_indices, object_consistency=object_consistency,
                 keep_largest_component=keep_largest_component,
                 discovery_dilation_radius_px=object_discovery_dilation_px,
+                foreground_threshold=tool_union_threshold,
             ) if self._tool_indices else PassthroughProbabilityPostprocessor()
         )
         self._source_to_mask = source_to_mask

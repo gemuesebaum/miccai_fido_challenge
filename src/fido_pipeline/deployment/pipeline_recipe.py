@@ -113,6 +113,7 @@ class FidoPipelineRecipe:
 
     postprocessing: str = "object_consistency"  # or "passthrough"
     keep_largest_component: bool = False
+    tool_union_threshold: float = .5
 
     failure = FailureBranch()  # stateless, never needs a pipeline -- always shared
 
@@ -135,6 +136,7 @@ class FidoPipelineRecipe:
         builder = SubmissionBundleBuilder(configuration={
             "postprocessing": self.postprocessing,
             "keep_largest_component": self.keep_largest_component,
+            "tool_union_threshold": self.tool_union_threshold,
             "oct_class_mapping": {
                 "vessels": "vessels", "ilm": "ilm", "forceps": "forceps",
                 "endoilluminator": "endoilluminator", "cannula": "cannula",
