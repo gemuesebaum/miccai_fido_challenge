@@ -1,4 +1,6 @@
 from .analysis import BenchmarkRunAnalyzer, load_records
+from .cannula_baseline import CannulaToolOnlyBaseline, cannula_only_mask
+from .cannula_cohort import CannulaCohortSampler, cannula_only_case_ids
 from .comparison import BenchmarkRunComparator
 from .hpo import MaskRegistrationHPO
 from .models import BenchmarkCase, segmented_benchmark_case
@@ -22,4 +24,5 @@ __all__ = [
     "ChallengePipelineBenchmarkRunner",
     "PSORangeAnalyzer", "RefinementEffectAnalyzer", "decompose_homography_delta", "paired_case_comparison",
     "EnsembleProbabilityCache", "ErrorQuintileScenarioSampler", "ProductionPipelineHPO",
+    "CannulaCohortSampler", "cannula_only_case_ids", "CannulaToolOnlyBaseline", "cannula_only_mask",
 ]

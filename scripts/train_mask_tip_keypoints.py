@@ -288,6 +288,8 @@ def main() -> None:
     history = []
     best_validation_loss = float("inf")
     best_epoch = -1
+    best_validation_loss_raw = float("inf")
+    best_epoch_raw = -1
     epochs_without_improvement = 0
     started = time.time()
 
@@ -301,28 +303,43 @@ def main() -> None:
         validation_metrics = run_epoch(
             evaluation_model, loss_fn, validation_loader, device, channels=channels,
         )
+        # Early stopping/checkpoint selection stays governed by the EMA (or raw,
+        # if --use-ema 0) model's own validation loss, unchanged -- this extra
+        # pass just tracks the RAW model's independent best-so-far in parallel,
+        # purely so `best_raw.pt` is an option later, not a second stopping rule.
+        raw_validation_metrics = (
+            run_epoch(model, loss_fn, validation_loader, device, channels=channels)
+            if ema is not None else validation_metrics
+        )
 
         row = {
             "epoch": epoch, "train": train_metrics, "validation": validation_metrics,
+            "validation_raw": raw_validation_metrics if ema is not None else None,
             "learning_rate": scheduler.get_last_lr(), "elapsed_s": time.time() - started,
         }
         history.append(row)
-        print(
-            f"[{epoch + 1}/{args.epochs}] train_loss={train_metrics['loss']:.4f} "
-            f"val_loss={validation_metrics['loss']:.4f} "
-            f"val_presence_acc={validation_metrics['presence_accuracy']:.3f}"
-        )
 
-        if validation_metrics["loss"] < best_validation_loss:
+        improved = validation_metrics["loss"] < best_validation_loss
+        if improved:
             best_validation_loss = validation_metrics["loss"]
             best_epoch = epoch
             epochs_without_improvement = 0
             torch.save(evaluation_model.state_dict(), args.output / "best.pt")
         else:
             epochs_without_improvement += 1
-            if epochs_without_improvement >= args.early_stopping_patience:
-                print(f"Early stopping at epoch {epoch + 1} (best epoch {best_epoch + 1})")
-                break
+        status = "BEST" if improved else f"stale {epochs_without_improvement}/{args.early_stopping_patience}"
+        print(
+            f"[{epoch + 1}/{args.epochs}] train_loss={train_metrics['loss']:.4f} "
+            f"val_loss={validation_metrics['loss']:.4f} "
+            f"val_presence_acc={validation_metrics['presence_accuracy']:.3f} [{status}]"
+        )
+        if ema is not None and raw_validation_metrics["loss"] < best_validation_loss_raw:
+            best_validation_loss_raw = raw_validation_metrics["loss"]
+            best_epoch_raw = epoch
+            torch.save(model.state_dict(), args.output / "best_raw.pt")
+        if not improved and epochs_without_improvement >= args.early_stopping_patience:
+            print(f"Early stopping at epoch {epoch + 1} (best epoch {best_epoch + 1})")
+            break
 
     torch.save(evaluation_model.state_dict(), args.output / "final_ema.pt" if ema is not None else args.output / "final.pt")
     (args.output / "history.json").write_text(json.dumps(history, indent=2))
@@ -333,6 +350,13 @@ def main() -> None:
         test_metrics = run_epoch(model, loss_fn, test_loader, device, channels=channels)
         (args.output / "test.json").write_text(json.dumps(test_metrics, indent=2))
         print("test:", test_metrics)
+
+        if ema is not None:
+            raw_best_state = torch.load(args.output / "best_raw.pt", map_location=device)
+            model.load_state_dict(raw_best_state)
+            test_metrics_raw = run_epoch(model, loss_fn, test_loader, device, channels=channels)
+            (args.output / "test_raw.json").write_text(json.dumps(test_metrics_raw, indent=2))
+            print("test (raw, non-EMA best):", test_metrics_raw)
 
     run_metadata = {
         "modality": args.modality, "heads": args.heads, "input_source": "mask", "sigma": sigma,
@@ -345,8 +369,11 @@ def main() -> None:
         "output_shape": output_shape, "test_scenario": args.test_scenario,
         "validation_fraction": args.validation_fraction, "seed": args.seed,
         "backbone": args.backbone, "pretrained": bool(args.pretrained),
+        "use_ema": bool(ema is not None),
         "epochs_run": len(history), "best_epoch": best_epoch,
         "best_validation_loss": best_validation_loss,
+        "best_epoch_raw": best_epoch_raw if ema is not None else None,
+        "best_validation_loss_raw": best_validation_loss_raw if ema is not None else None,
         "train_cases": len(train_indices), "validation_cases": len(validation_indices),
         "test_cases": len(test_indices),
     }

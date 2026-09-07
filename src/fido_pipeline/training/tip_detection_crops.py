@@ -7,8 +7,12 @@ CF keypoint model does -- see ``scripts/train_tip_detection_crops.py``'s
 module docstring for the full motivation. Because the detector has no known
 tip to anchor on at inference time, inference over a full frame has to be
 a real sliding window (tile the frame, run each crop, stitch heatmaps back
-into full-frame coordinates via elementwise max, then peak-find) -- that
-part lives in the inference script, not here.
+into full-frame coordinates via elementwise max, then peak-find) --
+``sliding_window_heatmap`` below implements the tile/run/stitch part; the
+final peak-find + presence gating stays a caller concern (matches every
+other tip/junction model's inference convention in this project, e.g.
+notebooks 31/36/38's identical ``peak_local_max`` + presence-threshold
+pattern).
 
 Four crop categories per case (weighted by ``ratio``, default 3:1:1:1):
 
@@ -375,3 +379,66 @@ class TipDetectionCropEvaluationDataset(Dataset):
             "category": category,
             "top": top, "left": left, "size": size,
         }
+
+
+def _tile_positions(dimension: int, size: int, stride: int) -> list[int]:
+    """Grid positions along one axis covering ``[0, dimension)`` with
+    ``size``-wide windows every ``stride`` pixels, plus one final window
+    flush with the far edge so the last few pixels are never left
+    uncovered by a stride that doesn't evenly divide ``dimension - size``."""
+    if dimension <= size:
+        return [0]
+    positions = list(range(0, dimension - size + 1, stride))
+    if positions[-1] != dimension - size:
+        positions.append(dimension - size)
+    return positions
+
+
+@torch.no_grad()
+def sliding_window_heatmap(
+    model: torch.nn.Module, image: np.ndarray, device: torch.device, *,
+    crop_size: int, stride: int | None = None, presence_threshold: float = 0.5, batch_size: int = 16,
+) -> np.ndarray:
+    """Tile a full-frame CF image into overlapping ``crop_size`` windows,
+    run the crop-based detector on each, and stitch the per-channel
+    (tip, junction) heatmaps back into full-frame coordinates via
+    elementwise max -- the missing piece flagged in this module's and
+    ``scripts/train_tip_detection_crops.py``'s docstrings ("no known tip to
+    anchor a crop on at inference time" is exactly why this has to tile the
+    whole frame rather than crop once).
+
+    A tile only contributes its heatmap where that same tile's own
+    presence head agrees the keypoint is actually in-frame (sub-threshold
+    tiles contribute zero) -- the same presence-gating convention every
+    other tip/junction model's inference code in this project already
+    uses (see notebooks 31/36/38), just applied per-tile before the merge
+    instead of once on a single crop. Peak-finding on the returned merged
+    heatmap is left to the caller (same reason).
+
+    ``stride`` defaults to half ``crop_size`` (50% overlap) -- small enough
+    that a tip anywhere in the frame lands comfortably away from at least
+    one tile's border, without so many tiles that CPU inference on a full
+    1024x1024 frame becomes slow.
+    """
+    channels, height, width = image.shape
+    size = min(crop_size, height, width)
+    stride = stride or max(1, size // 2)
+    tops = _tile_positions(height, size, stride)
+    lefts = _tile_positions(width, size, stride)
+    positions = [(top, left) for top in tops for left in lefts]
+
+    merged_heatmap = np.zeros((2, height, width), dtype=np.float32)
+    for start in range(0, len(positions), batch_size):
+        batch_positions = positions[start:start + batch_size]
+        crops = np.stack([
+            image[:, top:top + size, left:left + size] for top, left in batch_positions
+        ]).astype(np.float32)
+        input_tensor = torch.from_numpy(crops).to(device)
+        heatmap_logits, presence_logits = model(input_tensor)
+        heatmap = torch.sigmoid(heatmap_logits).cpu().numpy()
+        presence = torch.sigmoid(presence_logits).cpu().numpy()
+        gated = heatmap * (presence[:, :, None, None] >= presence_threshold)
+        for (top, left), tile_heatmap in zip(batch_positions, gated):
+            window = merged_heatmap[:, top:top + size, left:left + size]
+            np.maximum(window, tile_heatmap, out=window)
+    return merged_heatmap

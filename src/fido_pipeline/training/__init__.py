@@ -26,7 +26,7 @@ from .tip_detection_crops import (
     CATEGORY_ENDOILLUMINATOR as TIP_DETECTION_CATEGORY_ENDOILLUMINATOR,
     CATEGORY_SHAFT as TIP_DETECTION_CATEGORY_SHAFT,
     CATEGORY_TIP as TIP_DETECTION_CATEGORY_TIP,
-    TipDetectionCropDataset, TipDetectionCropEvaluationDataset,
+    TipDetectionCropDataset, TipDetectionCropEvaluationDataset, sliding_window_heatmap,
 )
 from .tool_consistency import ToolConsistencyDiagnostics, ToolObjectConsistencyPostprocessor
 from .segmentation_inference import SegmentationInferenceEngine, SegmentationPrediction
@@ -114,7 +114,8 @@ __all__ = [
     "hybrid_scenario_train_validation_test_split",
     "HeatmapPresenceLoss", "SegmentationAuxiliaryLoss", "ToolKeypointDataset", "load_tool_keypoint_records",
     "TipCropRefinementLoss", "TipCropDataset", "TipCropEvaluationDataset",
-    "TipDetectionCropDataset", "TipDetectionCropEvaluationDataset", "TIP_DETECTION_CATEGORY_TIP",
+    "TipDetectionCropDataset", "TipDetectionCropEvaluationDataset", "sliding_window_heatmap",
+    "TIP_DETECTION_CATEGORY_TIP",
     "TIP_DETECTION_CATEGORY_SHAFT", "TIP_DETECTION_CATEGORY_ENDOILLUMINATOR", "TIP_DETECTION_CATEGORY_BACKGROUND",
     "CATEGORY_TIP", "CATEGORY_EMPTY", "CATEGORY_SHAFT", "rectangle_distance_to_point",
     "render_gaussian_heatmap", "build_target", "CHANNEL_NAMES",
