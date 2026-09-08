@@ -55,7 +55,6 @@ from .tip_definition import CorrectedTipDefiner
 
 SCORE_ALPHA = 0.5
 SCORE_BETA = 0.5
-SCORE_MODE = "precision_recall"
 
 TIP_CORRECTION_RADII_PX = (0, 1, 2, 3, 4)
 RAY_RADII_PX = (32, 64, 128, 256, 512)
@@ -94,7 +93,7 @@ REGISTRAR_ROTATION_GRID_SIZE = 7
 # 512px working canvas, so the true scale should be roughly 2-4x -- this
 # bound still gives real margin around that without leaving the cheat
 # reachable.
-REGISTRAR_SCALE_SEARCH_BOUNDS = (0.5, 6.0)
+REGISTRAR_SCALE_SEARCH_BOUNDS = (0.1, 3.0)
 
 
 class PrecomputedCaseCache:
@@ -238,7 +237,7 @@ class CannulaRegistrationHPO:
         tip_definer = CorrectedTipDefiner(smoothing_radius_px=float(tip_correction_radius_px))
         ray_estimator = MaskRadiusRayEstimator(radius_px=float(ray_radius_px))
         registrar = TipAxisTverskyRegistrar(
-            tversky_alpha=SCORE_ALPHA, tversky_beta=SCORE_BETA, score_mode=SCORE_MODE,
+            tversky_alpha=SCORE_ALPHA, tversky_beta=SCORE_BETA,
             anchor_slide_bound_px=translation_range_px, rotation_range_deg=rotation_range_deg,
             scale_grid_size=REGISTRAR_SCALE_GRID_SIZE, anchor_slide_grid_size=REGISTRAR_ANCHOR_SLIDE_GRID_SIZE,
             rotation_grid_size=REGISTRAR_ROTATION_GRID_SIZE, scale_search_bounds=REGISTRAR_SCALE_SEARCH_BOUNDS,
@@ -247,7 +246,7 @@ class CannulaRegistrationHPO:
         gradient_refiner = GradientTverskyRefiner(
             translation_radius_px=translation_radius_px, rotation_range_deg=gradient_rotation_range_deg,
             scale_range_ratio=scale_range_ratio, tversky_alpha=SCORE_ALPHA, tversky_beta=SCORE_BETA,
-            score_mode=SCORE_MODE, steps=GRADIENT_STEPS,
+            steps=GRADIENT_STEPS,
         )
 
         records = []

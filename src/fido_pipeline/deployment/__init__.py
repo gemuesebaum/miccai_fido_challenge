@@ -14,6 +14,11 @@ from .pipeline_recipe import (
     FidoPipelineRecipe, SegmenterEnsembleSpec, SegmenterSpec, default_fido_pipeline_recipe,
     default_registration_branches,
 )
+from .production_recipe import (
+    PRODUCTION_CHECKPOINT, PRODUCTION_KEEP_LARGEST_COMPONENT, PRODUCTION_POSTPROCESSING,
+    PRODUCTION_RUN_ID, PRODUCTION_SPLIT_COUNT, PRODUCTION_THRESHOLD,
+    production_ensemble_spec, production_pipeline_recipe,
+)
 from .preprocessing import FundusPreprocessor, OCTProjectionPreprocessor, PrecomputedOCTProjectionPreprocessor
 from .providers import (
     CompositeMaskProvider, MeanProbabilityMerger, PassthroughProbabilityPostprocessor,
@@ -36,4 +41,7 @@ __all__ = [
     "IntegrationTestResult", "SegmentationTestResult", "PipelineIntegrationVisualizer",
     "TrainedPipelineIntegrationTester", "TrainingRunCatalog",
     "FidoSubmissionPreparer", "FourSpecialistSubmission", "SpecialistRun",
+    "PRODUCTION_RUN_ID", "PRODUCTION_CHECKPOINT", "PRODUCTION_THRESHOLD", "PRODUCTION_SPLIT_COUNT",
+    "PRODUCTION_POSTPROCESSING", "PRODUCTION_KEEP_LARGEST_COMPONENT",
+    "production_ensemble_spec", "production_pipeline_recipe",
 ]

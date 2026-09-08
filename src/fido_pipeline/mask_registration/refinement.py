@@ -35,6 +35,8 @@ class ClassAwareDiceRefiner(MaskHomographyRefiner):
         early_stopping_patience: int | None = 30,
         squareness_weight: float = 0.0,
         max_corner_offset_px: float | None = None,
+        score_mode: str = "dice",
+        precision_recall_beta: float = 0.5,
     ) -> None:
         self.moving_shape = moving_shape
         self.class_weights = dict(class_weights or {})
@@ -47,6 +49,8 @@ class ClassAwareDiceRefiner(MaskHomographyRefiner):
             early_stopping_patience=early_stopping_patience,
             squareness_weight=squareness_weight,
             max_corner_offset_px=max_corner_offset_px,
+            score_mode=score_mode,
+            precision_recall_beta=precision_recall_beta,
         )
 
     def refine(self, pair: MaskPair, initial: RegistrationResult) -> RegistrationResult:

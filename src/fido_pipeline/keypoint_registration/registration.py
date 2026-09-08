@@ -25,28 +25,29 @@ from .results import ModalityResult, RegistrationFit
 
 @dataclass(slots=True)
 class TipAxisTverskyRegistrar(Registrar):
-    """``score_mode='tversky'`` (default): ``TP / (TP + tversky_alpha*FP +
-    tversky_beta*FN)`` -- raw pixel counts sharing one denominator, so if
-    the fixed (CF) and moving (OCT) masks have very different absolute
-    extents (e.g. CF genuinely shows more of the same tool), FN/FP counts
-    that scale with one mask's own size can dominate regardless of
-    tversky_alpha/tversky_beta, biasing scale one way or the other for
-    reasons that have nothing to do with fit quality.
+    """Scores a candidate (scale, shift, dtheta) as ``tversky_alpha*precision
+    + tversky_beta*recall``, where ``precision = TP/(TP+FP)`` and
+    ``recall = TP/(TP+FN)`` are each already normalized by their OWN mask's
+    extent before combining -- a 50% coverage scores 0.5 whether the mask
+    has 500 or 50,000 pixels, so a size asymmetry between the fixed (CF)
+    and moving (OCT) masks (e.g. CF genuinely shows more of the same tool)
+    can't dominate the score for reasons that have nothing to do with fit
+    quality. (The plain-Tversky formula -- one denominator shared across
+    raw pixel counts, vulnerable to exactly that size-asymmetry bias -- was
+    tried and dropped; this class no longer computes it.)
 
-    ``score_mode='precision_recall'``: ``tversky_alpha*precision +
-    tversky_beta*recall``, where ``precision = TP/(TP+FP)`` and
-    ``recall = TP/(TP+FN)`` are each already normalized by their OWN
-    mask's extent before combining -- a 50% coverage scores 0.5 whether
-    the mask has 500 or 50,000 pixels, so a size asymmetry between the two
-    masks can no longer dominate the score the way it can under
-    ``'tversky'``. Same ``tversky_alpha``/``tversky_beta`` fields either
-    way, just reinterpreted as precision/recall weights in this mode.
+    ``scale_search_bounds`` defaults to ``(0.1, 3.0)`` (narrowed from the
+    theoretical full ``(0.1, 30.0)`` range): a wide bound otherwise leaves a
+    degenerate large-scale "cheat" reachable -- blow the OCT mask up until
+    it coincidentally covers enough of the CF mask to score well at
+    physically nonsensical, catastrophically wrong corner error (see
+    ``cannula_registration_hpo.py``'s own comment for the original
+    measurement).
     """
 
     tversky_alpha: float = 1.0
     tversky_beta: float = 0.0
-    score_mode: str = "tversky"  # 'tversky' | 'precision_recall'
-    scale_search_bounds: tuple[float, float] = (0.1, 30.0)
+    scale_search_bounds: tuple[float, float] = (0.1, 3.0)
     scale_grid_size: int = 600
     anchor_slide_bound_px: float = 0.0    # 0 disables sliding -- exact tip-pin, matches notebook 34's version
     anchor_slide_grid_size: int = 41      # odd, so 0 is an exact grid point -- ~0.5px resolution over the full +/- bound
@@ -120,9 +121,6 @@ class TipAxisTverskyRegistrar(Registrar):
             homography[:2, 2] = translation
             return homography
 
-        if self.score_mode not in ("tversky", "precision_recall"):
-            raise ValueError("score_mode must be 'tversky' or 'precision_recall'")
-
         def tversky(scale: float, shift: float, dtheta: float) -> float:
             search_homography = scale_to_search_fixed @ homography_for(scale, shift, dtheta) @ scale_from_search_moving
             warped = cv2.warpPerspective(
@@ -133,12 +131,9 @@ class TipAxisTverskyRegistrar(Registrar):
             true_positive = np.logical_and(warped, fixed_mask).sum()
             false_positive = np.logical_and(warped, ~fixed_mask).sum()
             false_negative = np.logical_and(~warped, fixed_mask).sum()
-            if self.score_mode == "precision_recall":
-                precision = true_positive / (true_positive + false_positive) if (true_positive + false_positive) else 0.0
-                recall = true_positive / (true_positive + false_negative) if (true_positive + false_negative) else 0.0
-                return self.tversky_alpha * precision + self.tversky_beta * recall
-            denominator = true_positive + self.tversky_alpha * false_positive + self.tversky_beta * false_negative
-            return true_positive / denominator if denominator else 0.0
+            precision = true_positive / (true_positive + false_positive) if (true_positive + false_positive) else 0.0
+            recall = true_positive / (true_positive + false_negative) if (true_positive + false_negative) else 0.0
+            return self.tversky_alpha * precision + self.tversky_beta * recall
 
         scale_grid = np.geomspace(*self.scale_search_bounds, self.scale_grid_size)
 

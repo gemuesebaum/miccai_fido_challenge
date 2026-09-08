@@ -206,11 +206,12 @@ class ToolKeypointRegistrationPipeline:
         segmentation = self.oct_segmenter.segment(case.oct_volume)
         tool_mask_native = self.oct_segmenter.tool_mask(segmentation, self.tool_name)
         forceps_mask_native = self.oct_segmenter.tool_mask(segmentation, "forceps")
+        cannula_mask_native = self.oct_segmenter.tool_mask(segmentation, "cannula")
         # Same native-orientation convention as tool_mask_native -- kept purely
         # for optional downstream consumers (e.g. GradientTverskyRefiner), unused
         # by anything in this module itself.
         tool_probability_native = self.oct_segmenter.tool_probability(segmentation, self.tool_name)
-        keypoints = self.oct_keypoint_extractor.extract(forceps_mask_native, tool_mask_native)
+        keypoints = self.oct_keypoint_extractor.extract(forceps_mask_native, cannula_mask_native)
 
         native_height, native_width = tool_mask_native.shape
         resample_height, resample_width = self.oct_resample_shape

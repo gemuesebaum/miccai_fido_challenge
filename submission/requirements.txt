@@ -4,6 +4,7 @@ monai>=1.4,<2
 opencv-python-headless>=4.11,<4.12
 pillow>=11,<12
 rich>=14.2
+scikit-image>=0.24
 scipy>=1.13
 torchvision>=0.22,<0.23
 tqdm>=4.67

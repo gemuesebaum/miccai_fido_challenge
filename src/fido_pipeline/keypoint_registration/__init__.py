@@ -1,4 +1,4 @@
-"""Parallel CF/OCT keypoint-and-skeleton-ray tool registration pipeline.
+"""Parallel CF/OCT keypoint-and-ray tool registration pipeline.
 
 Each branch (CF, OCT) is: segmentation -> keypoint extraction -> tip
 definition -> ray estimation, one pluggable object per step (see
@@ -25,12 +25,12 @@ from .pipeline import (
     PipelineFailure, PrecomputedCase, PrecomputedModality, ToolKeypointRegistrationPipeline,
     compose_source_homography,
 )
-from .ray import MaskRadiusRayEstimator, SkeletonRadiusRayEstimator, SkeletonWalkRayEstimator
+from .ray import MaskPCAAxisEstimator, MaskRadiusRayEstimator
 from .registration import TipAxisTverskyRegistrar
 from .results import KeypointResult, ModalityResult, PipelineResult, RayResult, RegistrationFit, TipResult
 from .segmentation import EnsembleToolSegmenter, build_ensemble_segmenters
 from .tip_definition import (
-    CorrectedTipDefiner, HighestConfidenceTipDefiner, PassthroughTipDefiner, RayExtremeTipDefiner,
+    CorrectedTipDefiner, ForcepsAnchorDefiner, HighestConfidenceTipDefiner, PassthroughTipDefiner, RayExtremeTipDefiner,
 )
 
 __all__ = [
@@ -38,7 +38,7 @@ __all__ = [
     "EnsembleToolSegmenter", "build_ensemble_segmenters",
     "ImageKeypointExtractor", "MaskKeypointExtractor",
     "PassthroughTipDefiner", "RayExtremeTipDefiner", "HighestConfidenceTipDefiner", "CorrectedTipDefiner",
-    "SkeletonWalkRayEstimator", "SkeletonRadiusRayEstimator", "MaskRadiusRayEstimator",
+    "ForcepsAnchorDefiner", "MaskRadiusRayEstimator", "MaskPCAAxisEstimator",
     "TipAxisTverskyRegistrar",
     "GradientTverskyRefiner", "GradientRefinementResult",
     "ToolKeypointRegistrationPipeline", "PipelineFailure", "compose_source_homography",

@@ -78,6 +78,8 @@ class ClassAwareDiceHomographyRefiner(TransformRefiner):
         minimum_delta: float = 1e-5,
         squareness_weight: float = 0.0,
         max_corner_offset_px: float | None = None,
+        score_mode: str = "dice",
+        precision_recall_beta: float = 0.5,
     ) -> None:
         if iterations <= 0 or learning_rate <= 0:
             raise ValueError("iterations and learning_rate must be positive")
@@ -85,6 +87,13 @@ class ClassAwareDiceHomographyRefiner(TransformRefiner):
             raise ValueError("optimization_shape must contain dimensions > 1")
         if max_corner_offset_px is not None and max_corner_offset_px <= 0:
             raise ValueError("max_corner_offset_px must be positive")
+        if score_mode not in ("dice", "precision_recall"):
+            raise ValueError(f"score_mode must be 'dice' or 'precision_recall', got {score_mode!r}")
+        self.score_mode = score_mode
+        # alpha = 1 - precision_recall_beta -- same single-knob convention as
+        # keypoint_registration.TipAxisTverskyRegistrar. Only used when
+        # score_mode='precision_recall'; ignored (not even read) under 'dice'.
+        self.precision_recall_beta = float(precision_recall_beta)
         self.iterations = int(iterations)
         self.learning_rate = float(learning_rate)
         self.optimization_shape = tuple(map(int, optimization_shape))
@@ -176,7 +185,7 @@ class ClassAwareDiceHomographyRefiner(TransformRefiner):
         stale = 0
         with torch.no_grad():
             before_warp = self._warp(moving_tensor, initial_matrix, self.optimization_shape)
-            before_dice = self._per_class_dice(fixed_tensor, before_warp, self.smooth)
+            before_dice = self._per_class_score(fixed_tensor, before_warp)
             best_loss = float(1.0 - torch.sum(weights * before_dice))
 
         def objective():
@@ -184,7 +193,7 @@ class ClassAwareDiceHomographyRefiner(TransformRefiner):
             points = target_corners + corner_offsets
             matrix = _homography_from_four_points(source_corners, points)
             warped = self._warp(moving_tensor, matrix, self.optimization_shape)
-            dice = self._per_class_dice(fixed_tensor, warped, self.smooth)
+            dice = self._per_class_score(fixed_tensor, warped)
             loss = 1.0 - torch.sum(weights * dice)
             loss = loss + self.regularization * corner_offsets.square().mean()
             if self.squareness_weight:
@@ -206,9 +215,7 @@ class ClassAwareDiceHomographyRefiner(TransformRefiner):
                 evaluated_warp = self._warp(
                     moving_tensor, evaluated_matrix, self.optimization_shape
                 )
-                evaluated_dice = self._per_class_dice(
-                    fixed_tensor, evaluated_warp, self.smooth
-                )
+                evaluated_dice = self._per_class_score(fixed_tensor, evaluated_warp)
                 evaluated_loss = 1.0 - torch.sum(weights * evaluated_dice)
                 if self.squareness_weight:
                     evaluated_loss = evaluated_loss + self.squareness_weight * _squareness_penalty(
@@ -230,7 +237,7 @@ class ClassAwareDiceHomographyRefiner(TransformRefiner):
         )
         with torch.no_grad():
             after_warp = self._warp(moving_tensor, final_opt_tensor, self.optimization_shape)
-            after_dice = self._per_class_dice(fixed_tensor, after_warp, self.smooth)
+            after_dice = self._per_class_score(fixed_tensor, after_warp)
         final_opt = final_opt_tensor.detach().cpu().numpy().astype(np.float64)
         final_full = self._rescale_homography(
             final_opt,
@@ -276,6 +283,31 @@ class ClassAwareDiceHomographyRefiner(TransformRefiner):
         intersection = (fixed * warped).sum(dim=dimensions)
         denominator = fixed.sum(dim=dimensions) + warped.sum(dim=dimensions)
         return (2 * intersection + smooth) / (denominator + smooth)
+
+    @staticmethod
+    def _per_class_precision_recall(fixed, warped, smooth: float, alpha: float, beta: float):
+        """Soft precision/recall score, each normalized by its OWN mask's
+        extent (unlike plain Dice's single shared denominator) -- alpha
+        weights precision (does the warped mask avoid covering area the
+        fixed mask doesn't have), beta weights recall (does the warped mask
+        avoid MISSING area the fixed mask does have). Differentiable, same
+        (fixed, warped) probability-tensor convention as ``_per_class_dice``,
+        so it drops into the exact same gradient-descent loop unchanged."""
+        dimensions = (0, 2, 3)
+        intersection = (fixed * warped).sum(dim=dimensions)
+        precision = (intersection + smooth) / (warped.sum(dim=dimensions) + smooth)
+        recall = (intersection + smooth) / (fixed.sum(dim=dimensions) + smooth)
+        return alpha * precision + beta * recall
+
+    def _per_class_score(self, fixed, warped):
+        """Dispatches on ``self.score_mode`` -- 'dice' (default, historical
+        behavior, unaffected by this method existing at all) or
+        'precision_recall' (``self.precision_recall_beta`` weights recall,
+        ``1 - self.precision_recall_beta`` weights precision)."""
+        if self.score_mode == "dice":
+            return self._per_class_dice(fixed, warped, self.smooth)
+        alpha = 1.0 - self.precision_recall_beta
+        return self._per_class_precision_recall(fixed, warped, self.smooth, alpha, self.precision_recall_beta)
 
     @staticmethod
     def _warp(moving, moving_to_fixed, output_shape):

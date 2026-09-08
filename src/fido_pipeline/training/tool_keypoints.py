@@ -128,6 +128,8 @@ class ToolKeypointDataset(Dataset):
         *, modality: str, sigma: float, projection_cache: str | Path | None = None,
         semantic_mask_cache: str | Path | None = None, input_source: str = "image",
         predicted_mask_cache: str | Path | None = None, predicted_mask_probability: float = 0.0,
+        occlusion_probability: float = 0.0, occlusion_size_min: int = 128, occlusion_size_max: int = 256,
+        decoy_dropout_probability: float | None = None,
     ) -> None:
         if modality not in ("cf", "oct"):
             raise ValueError("modality must be 'cf' or 'oct'")
@@ -141,6 +143,10 @@ class ToolKeypointDataset(Dataset):
             raise ValueError("predicted_mask_cache only applies when input_source='mask'")
         if not 0.0 <= predicted_mask_probability <= 1.0:
             raise ValueError("predicted_mask_probability must be in [0, 1]")
+        if not 0.0 <= occlusion_probability <= 1.0:
+            raise ValueError("occlusion_probability must be in [0, 1]")
+        if occlusion_size_min > occlusion_size_max:
+            raise ValueError("occlusion_size_min must be <= occlusion_size_max")
         self.raw_root = Path(raw_root)
         self.modality = modality
         self.input_source = input_source
@@ -149,6 +155,28 @@ class ToolKeypointDataset(Dataset):
         self.projection_cache = None if projection_cache is None else Path(projection_cache)
         self.fido_dataset = FidoDataset(self.raw_root)
         self.predicted_mask_probability = float(predicted_mask_probability)
+        # See _apply_occlusion's own docstring: a tool tip is present in
+        # nearly every real frame, so without this the presence head has a
+        # valid, stable local optimum ("always predict present") that the
+        # natural data can never penalize it out of. 0.0 (default) is a
+        # pure no-op -- existing behavior byte-for-byte unchanged.
+        self.occlusion_probability = float(occlusion_probability)
+        self.occlusion_size_min = int(occlusion_size_min)
+        self.occlusion_size_max = int(occlusion_size_max)
+        # Defaults to occlusion_probability, not 0.0: without an independent
+        # decoy dropout that ALSO fires on tip-PRESENT frames, "a square is
+        # blanked out somewhere" becomes a perfect, trivial predictor of
+        # presence=False all by itself -- the model would learn to detect
+        # the dropout square, not the tip, which is a strictly worse
+        # shortcut than the "always predict present" collapse this whole
+        # augmentation exists to fix. Same size range, placed so it never
+        # covers a surviving tip/junction point (else it would silently
+        # mislabel a genuinely-visible keypoint as absent).
+        self.decoy_dropout_probability = (
+            float(occlusion_probability) if decoy_dropout_probability is None else float(decoy_dropout_probability)
+        )
+        if not 0.0 <= self.decoy_dropout_probability <= 1.0:
+            raise ValueError("decoy_dropout_probability must be in [0, 1]")
 
         def load_segmentation_cache(root: str | Path):
             filename = "fundus_masks.npz" if modality == "cf" else "oct_masks.npz"
@@ -252,6 +280,90 @@ class ToolKeypointDataset(Dataset):
         union = per_class.max(axis=0, keepdims=True)
         return np.concatenate([per_class, union], axis=0)
 
+    def _random_region(self, shape: tuple[int, int]) -> tuple[int, int, int, int]:
+        height, width = shape
+        size = int(np.random.randint(self.occlusion_size_min, self.occlusion_size_max + 1))
+        top = int(np.random.randint(0, max(1, height - size + 1)))
+        left = int(np.random.randint(0, max(1, width - size + 1)))
+        return top, left, min(height, top + size), min(width, left + size)
+
+    @staticmethod
+    def _region_contains(region: tuple[int, int, int, int], point) -> bool:
+        top, left, bottom, right = region
+        x, y = point
+        return left <= x < right and top <= y < bottom
+
+    def _decoy_region(self, tool_entries: dict, shape: tuple[int, int], attempts: int = 5):
+        """A same-size-range square placed WITHOUT regard to any tip
+        location, rejection-sampled to avoid covering a still-surviving
+        tip/junction point (else it would silently mislabel a genuinely
+        visible keypoint as absent). Never touches any target -- purely a
+        decorrelation signal, see ``decoy_dropout_probability``'s own
+        comment for why this needs to exist at all."""
+        surviving_points = []
+        for entry in tool_entries.values():
+            surviving_points.extend(entry.get("tip") or [])
+            if entry.get("junction") is not None:
+                surviving_points.append(entry["junction"])
+        for _ in range(attempts):
+            region = self._random_region(shape)
+            if not any(self._region_contains(region, point) for point in surviving_points):
+                return [region]
+        return []  # rare (small frame, many keypoints) -- skip rather than mislabel
+
+    def _apply_occlusion(self, tool_entries: dict, shape: tuple[int, int]) -> tuple[dict, list]:
+        """Two INDEPENDENT draws, combined:
+
+        1. With probability ``self.occlusion_probability``, blank a random
+           ``occlusion_size_min``..``occlusion_size_max`` square around
+           EVERY currently-present tip point (a tool almost never co-occurs
+           with another -- see this session's own 0/1214 forceps+cannula
+           co-occurrence measurement -- so in practice this is "the" tip,
+           not "a" tip), removing those tip points (and any junction point
+           the same region happens to also cover) from the returned
+           entries -- this is the actual negative-example manufacturing.
+        2. With probability ``self.decoy_dropout_probability`` (defaults to
+           the same value as (1), see that field's own comment), ALSO blank
+           an unrelated same-size-range square placed without regard to any
+           tip -- this can fire independently of (1), including on frames
+           where the tip stays fully visible. Without this, "a square is
+           blanked out somewhere in this frame" would be a trivial, perfect
+           predictor of presence=False all by itself, and the model would
+           learn to detect the dropout square instead of the tip -- a
+           strictly worse shortcut than the collapse this augmentation
+           exists to fix in the first place.
+
+        Occluding only SOME of several simultaneously-present tips in (1)
+        would still leave a genuine tip visible elsewhere in frame, which is
+        a correct "presence=True" example, not the negative one this
+        augmentation exists to manufacture -- so every present tip is
+        occluded together whenever (1) fires, never a subset.
+        """
+        filtered = tool_entries
+        regions: list[tuple[int, int, int, int]] = []
+        if self.occlusion_probability > 0 and np.random.random() < self.occlusion_probability:
+            height, width = shape
+            filtered = {}
+            for tool_class, entry in tool_entries.items():
+                tip_points = list(entry.get("tip") or [])
+                junction = entry.get("junction")
+                junction_occluded = False
+                for x, y in tip_points:
+                    size = int(np.random.randint(self.occlusion_size_min, self.occlusion_size_max + 1))
+                    half = size / 2
+                    top, left = max(0, int(y - half)), max(0, int(x - half))
+                    bottom, right = min(height, top + size), min(width, left + size)
+                    regions.append((top, left, bottom, right))
+                    if junction is not None and left <= junction[0] < right and top <= junction[1] < bottom:
+                        junction_occluded = True
+                filtered[tool_class] = {
+                    "tip": [],  # every present tip is occluded together -- see docstring above
+                    "junction": None if junction_occluded else junction,
+                }
+        if self.decoy_dropout_probability > 0 and np.random.random() < self.decoy_dropout_probability:
+            regions.extend(self._decoy_region(filtered, shape))
+        return filtered, regions
+
     def __getitem__(self, index: int) -> dict:
         case_id = self.case_ids[index]
         record = self.records[case_id]
@@ -266,6 +378,11 @@ class ToolKeypointDataset(Dataset):
             for tool_class, sides in record["tools"].items()
             if self.modality in sides
         }
+        tool_entries, occlusion_regions = self._apply_occlusion(tool_entries, shape)
+        if occlusion_regions:
+            image = image.copy()
+            for top, left, bottom, right in occlusion_regions:
+                image[..., top:bottom, left:right] = 0
         heatmap, presence, awing_weight = build_target(tool_entries, shape, self.sigma)
         valid = np.ones((1, *shape), dtype=np.float32)
 

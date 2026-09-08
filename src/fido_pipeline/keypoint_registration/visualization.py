@@ -105,9 +105,9 @@ def _draw_ray(ax, result: PipelineResult, modality: str, ray_length: float) -> N
     if ray is not None:
         tip = tip_result.point
         if len(ray.path):
-            # Markers, not a connected line: SkeletonRadiusRayEstimator's
-            # neighborhood is an unordered point cloud, not an ordered walk,
-            # so a connecting line would be misleading either way.
+            # Markers, not a connected line: the radius/PCA-based ray
+            # estimators fit an unordered point-cloud neighborhood, not an
+            # ordered walk, so a connecting line would be misleading either way.
             ax.plot(ray.path[:, 0], ray.path[:, 1], ".", color="#00ffa2", markersize=4, label=f"ray-fit pixels ({len(ray.path)})")
         ray_start = tip - ray.direction * ray_length
         ray_end = tip + ray.direction * ray_length
@@ -157,7 +157,7 @@ def plot_ray_pair(result: PipelineResult, ray_length: tuple[float, float] = (60.
     plt.show()
 
 
-def plot_tversky_curve(result: PipelineResult) -> None:
+def plot_scale_score_curve(result: PipelineResult) -> None:
     if result.fit is None:
         print(f"{result.case_id}: pipeline failed ({result.failure_reason}) -- nothing to plot")
         return
@@ -165,7 +165,7 @@ def plot_tversky_curve(result: PipelineResult) -> None:
     fig, axes = plt.subplots(1, 2, figsize=(15, 5))
     axes[0].plot(fit.scale_grid, fit.scale_score_grid, color="#ff8a00")
     axes[0].axvline(fit.scale, color="#ff3b3b", linestyle="--", label=f"best scale={fit.scale:.2f}")
-    axes[0].set(xscale="log", xlabel="scale (log)", ylabel="Tversky", title=f"{result.case_id} · Tversky vs. scale")
+    axes[0].set(xscale="log", xlabel="scale (log)", ylabel="score", title=f"{result.case_id} · registration score vs. scale")
     axes[0].legend(); axes[0].grid(alpha=0.2)
 
     warped = _warp(result.oct.tool_mask, fit.homography, result.cf.tool_mask.shape)
@@ -191,7 +191,7 @@ def plot_anchor_slide_curve(result: PipelineResult) -> None:
     fig, ax = plt.subplots(figsize=(8, 4))
     ax.plot(fit.shift_grid, fit.shift_score_grid, color="#7656ff")
     ax.axvline(fit.anchor_shift_px, color="#ff3b3b", linestyle="--", label=f"optimum t={fit.anchor_shift_px:+.1f}px")
-    ax.set(xlabel="anchor slide t (px, along ray)", ylabel="best Tversky at that shift", title=f"{result.case_id} · anchor slide")
+    ax.set(xlabel="anchor slide t (px, along ray)", ylabel="best score at that shift", title=f"{result.case_id} · anchor slide")
     ax.legend(); ax.grid(alpha=0.2)
     plt.tight_layout()
     plt.show()
@@ -209,7 +209,7 @@ def plot_rotation_curve(result: PipelineResult) -> None:
         label=f"optimum rotation offset={fit.rotation_offset_deg:+.1f}deg",
     )
     ax.set(
-        xlabel="rotation offset (deg, around axis-derived angle)", ylabel="best Tversky at that offset",
+        xlabel="rotation offset (deg, around axis-derived angle)", ylabel="best score at that offset",
         title=f"{result.case_id} · rotation wiggle",
     )
     ax.legend(); ax.grid(alpha=0.2)
@@ -275,7 +275,7 @@ def plot_all(case, result: PipelineResult) -> None:
         plot_segmentation(case, result, modality)
         plot_keypoint_heatmap(case, result, modality)
         plot_ray(result, modality)
-    plot_tversky_curve(result)
+    plot_scale_score_curve(result)
     plot_anchor_slide_curve(result)
     plot_rotation_curve(result)
     plot_gt_vs_predicted_square(case, result)

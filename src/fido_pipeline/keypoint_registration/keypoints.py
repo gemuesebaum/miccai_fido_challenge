@@ -76,7 +76,7 @@ class ImageKeypointExtractor(KeypointExtractor):
 @dataclass(slots=True)
 class MaskKeypointExtractor(KeypointExtractor):
     """OCT: mask-input model (``mask_tip_keypoints_02__oct_*``), fed the
-    (forceps, tool, union) 3-channel mask this whole redesign trains on
+    (forceps, cannula, union) 3-channel mask this whole redesign trains on
     (see ``scripts/train_mask_tip_keypoints.py``) -- not the raw OCT image."""
 
     model: object
@@ -94,10 +94,10 @@ class MaskKeypointExtractor(KeypointExtractor):
             device=device, channel_names=channel_names,
         )
 
-    def extract(self, forceps_mask: np.ndarray, tool_mask: np.ndarray) -> KeypointResult:
+    def extract(self, forceps_mask: np.ndarray, cannula_mask: np.ndarray) -> KeypointResult:
         """Both masks native-orientation, same (H, W) shape -- builds the
-        (forceps, tool, union) input exactly like ``ToolKeypointDataset._load_mask_input``."""
-        per_class = np.stack([forceps_mask, tool_mask]).astype(np.float32)
+        (forceps, cannula, union) input exactly like ``ToolKeypointDataset._load_mask_input``."""
+        per_class = np.stack([forceps_mask, cannula_mask]).astype(np.float32)
         union = per_class.max(axis=0, keepdims=True)
         mask_input = np.concatenate([per_class, union], axis=0)
         input_tensor = torch.from_numpy(mask_input).unsqueeze(0).to(self.device)

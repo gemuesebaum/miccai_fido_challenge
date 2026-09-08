@@ -1,20 +1,20 @@
 """Optional continuous local refinement of a grid-search ``RegistrationFit``,
-via gradient descent on a SOFT (probability-based) Tversky objective.
+via gradient descent on a SOFT (probability-based) precision/recall objective.
 
-The grid search's own Tversky objective (thresholded BOOLEAN masks, warped
-with nearest-neighbor interpolation) is piecewise-constant in (scale,
-shift, rotation): nudging a continuous parameter by a tiny amount almost
-never changes which discrete source pixel a nearest-neighbor warp samples,
-so the score doesn't change either -- zero gradient almost everywhere,
-with sudden jumps only at isolated parameter values where a pixel's
-sampled location crosses a source-pixel boundary. A gradient-based
+The grid search's own precision/recall objective (thresholded BOOLEAN
+masks, warped with nearest-neighbor interpolation) is piecewise-constant
+in (scale, shift, rotation): nudging a continuous parameter by a tiny
+amount almost never changes which discrete source pixel a nearest-neighbor
+warp samples, so the score doesn't change either -- zero gradient almost
+everywhere, with sudden jumps only at isolated parameter values where a
+pixel's sampled location crosses a source-pixel boundary. A gradient-based
 optimizer dropped onto that objective has no usable signal.
 
 This instead warps the raw sigmoid PROBABILITY maps (not thresholded
 booleans) with BILINEAR interpolation (continuous, not a step function)
-and computes Tversky with soft sums instead of boolean counts -- exactly
-the differentiable Tversky *loss* already standard for training
-segmentation networks, applied here at inference time instead. Every
+and computes precision/recall with soft sums instead of boolean counts --
+exactly the differentiable Tversky-family *loss* already standard for
+training segmentation networks, applied here at inference time instead. Every
 warp/score computation is built as a PyTorch autograd graph, so the
 gradients used are analytic (via ``torch.linalg.inv`` and
 ``F.grid_sample``, both differentiable), not a finite-difference
@@ -103,13 +103,12 @@ class GradientTverskyRefiner:
     (see ``pipeline.py``'s ``_run_cf``/``_run_oct``) -- raises if missing
     rather than silently falling back to something else.
 
-    ``score_mode='tversky'`` (default): the standard soft-Tversky objective
-    described above. ``score_mode='precision_recall'``: ``tversky_alpha*precision
-    + tversky_beta*recall`` with soft precision/recall each normalized by
-    their OWN mask's (soft) extent -- see ``TipAxisTverskyRegistrar``'s
-    identical option for why this matters when the two masks have very
-    different absolute sizes. Same ``tversky_alpha``/``tversky_beta``
-    fields either way, just reinterpreted as precision/recall weights.
+    Score: ``tversky_alpha*precision + tversky_beta*recall`` with soft
+    precision/recall each normalized by their OWN mask's (soft) extent --
+    see ``TipAxisTverskyRegistrar``'s identical formula for why this
+    matters when the two masks have very different absolute sizes. (The
+    plain-Tversky objective -- one denominator shared across raw soft
+    counts -- was tried and dropped; this class no longer computes it.)
     """
 
     translation_radius_px: float = 15.0
@@ -119,11 +118,8 @@ class GradientTverskyRefiner:
     learning_rate: float = 1.0
     tversky_alpha: float = 1.0
     tversky_beta: float = 0.0
-    score_mode: str = "tversky"  # 'tversky' | 'precision_recall'
 
     def refine(self, fit: RegistrationFit, cf: ModalityResult, oct_: ModalityResult) -> GradientRefinementResult:
-        if self.score_mode not in ("tversky", "precision_recall"):
-            raise ValueError("score_mode must be 'tversky' or 'precision_recall'")
         cf_probability = cf.diagnostics.get("tool_probability")
         oct_probability = oct_.diagnostics.get("tool_probability")
         if cf_probability is None or oct_probability is None:
@@ -182,13 +178,9 @@ class GradientTverskyRefiner:
             true_positive = (warped * fixed_probability).sum()
             false_positive = (warped * (1 - fixed_probability)).sum()
             false_negative = ((1 - warped) * fixed_probability).sum()
-            if self.score_mode == "precision_recall":
-                precision = true_positive / (true_positive + false_positive + 1e-8)
-                recall = true_positive / (true_positive + false_negative + 1e-8)
-                score = self.tversky_alpha * precision + self.tversky_beta * recall
-            else:
-                denominator = true_positive + self.tversky_alpha * false_positive + self.tversky_beta * false_negative
-                score = true_positive / (denominator + 1e-8)
+            precision = true_positive / (true_positive + false_positive + 1e-8)
+            recall = true_positive / (true_positive + false_negative + 1e-8)
+            score = self.tversky_alpha * precision + self.tversky_beta * recall
             (-score).backward()
             optimizer.step()
 

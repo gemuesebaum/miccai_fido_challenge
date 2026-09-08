@@ -99,6 +99,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ema-decay", type=float, default=0.999)
     parser.add_argument("--use-ema", type=int, default=1)
     parser.add_argument("--elastic-probability", type=float, default=0.0)
+    parser.add_argument(
+        "--occlusion-probability", type=float, default=0.0,
+        help="Per-sample probability of blanking every currently-present tip (and any junction "
+        "it covers) with a random square -- manufactures genuine tip-absent training examples. "
+        "A tip is present in nearly every real frame, so without this the presence head has a "
+        "stable 'always predict present' local optimum the natural data can't penalize it out of. "
+        "0.0 (default) is a pure no-op. Applied to the TRAINING split only, never validation/test.",
+    )
+    parser.add_argument("--occlusion-size-min", type=int, default=128)
+    parser.add_argument("--occlusion-size-max", type=int, default=256)
+    parser.add_argument(
+        "--decoy-dropout-probability", type=float, default=None,
+        help="Independent probability of ALSO blanking an unrelated square (never covering a "
+        "surviving tip/junction). Defaults to --occlusion-probability -- without this, 'a square "
+        "is blanked somewhere' becomes a trivial shortcut for presence=False all by itself. "
+        "Pass 0.0 explicitly to disable and reproduce the unguarded (not recommended) behavior.",
+    )
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--backbone", default="tiny", choices=("tiny", "small"))
@@ -247,6 +264,9 @@ def main() -> None:
         args.raw, records, all_case_ids, modality=args.modality, sigma=sigma,
         projection_cache=projection_cache,
         semantic_mask_cache=args.semantic_mask_cache if segmentation_auxiliary else None,
+        occlusion_probability=args.occlusion_probability,
+        occlusion_size_min=args.occlusion_size_min, occlusion_size_max=args.occlusion_size_max,
+        decoy_dropout_probability=args.decoy_dropout_probability,
     )
     print(f"{len(full_dataset)}/{len(all_case_ids)} cases have a {args.modality} keypoint label")
 
@@ -256,15 +276,26 @@ def main() -> None:
     )
     print(f"train={len(train_indices)} validation={len(validation_indices)} test={len(test_indices)}")
 
+    # Occlusion must never touch validation/test -- a SEPARATE dataset
+    # instance (occlusion_probability=0.0) sharing the identical
+    # case_ids/records/etc gives byte-identical indexing (construction is
+    # pure filtering, no randomness) without occlusion's own randomness
+    # leaking into eval. A no-op, cheap extra object when
+    # occlusion_probability=0.0 anyway (the common case).
+    eval_dataset = full_dataset if args.occlusion_probability <= 0 else ToolKeypointDataset(
+        args.raw, records, all_case_ids, modality=args.modality, sigma=sigma,
+        projection_cache=projection_cache,
+        semantic_mask_cache=args.semantic_mask_cache if segmentation_auxiliary else None,
+    )
     train_loader = DataLoader(
         Subset(full_dataset, train_indices), batch_size=batch_size, shuffle=True,
         num_workers=args.workers, drop_last=len(train_indices) > batch_size,
     )
     validation_loader = DataLoader(
-        Subset(full_dataset, validation_indices), batch_size=batch_size, shuffle=False, num_workers=args.workers,
+        Subset(eval_dataset, validation_indices), batch_size=batch_size, shuffle=False, num_workers=args.workers,
     )
     test_loader = DataLoader(
-        Subset(full_dataset, test_indices), batch_size=batch_size, shuffle=False, num_workers=args.workers,
+        Subset(eval_dataset, test_indices), batch_size=batch_size, shuffle=False, num_workers=args.workers,
     ) if test_indices else None
 
     model_cls = TipJunctionSegmentationConvNeXtUNet if segmentation_auxiliary else TipJunctionHeatmapConvNeXtUNet

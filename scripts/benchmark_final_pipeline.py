@@ -143,8 +143,22 @@ TOOL_ONLY_CROP_SHAPE = (256, 256)
 DEADLINE_MS = 20_000.0
 
 
-def build_recipe(*, train_root: Path, roma_repository: Path, device: str) -> FidoPipelineRecipe:
+def build_recipe(
+    *, train_root: Path, roma_repository: Path, device: str,
+    dice_class_weights: dict | None = None,
+    dice_score_mode: str = "dice",
+    dice_precision_recall_beta: float = 0.5,
+) -> FidoPipelineRecipe:
+    """``dice_class_weights``/``dice_score_mode``/``dice_precision_recall_beta``
+    override the module-level ``DICE_CLASS_WEIGHTS`` default and
+    ``ClassAwareDiceRefiner``'s own defaults -- added for
+    ``benchmark_final_pipeline_dice_score_sweep.py`` to compare Dice against
+    a precision/recall-weighted loss and different class weightings without
+    duplicating this function. Every existing caller (this module's own
+    ``main()`` included) that doesn't pass them gets byte-identical behavior
+    to before these parameters existed."""
     resolved_device = resolve_device(device)
+    resolved_dice_class_weights = DICE_CLASS_WEIGHTS if dice_class_weights is None else dice_class_weights
 
     representation = SemanticColorRepresentation(threshold=MASK_THRESHOLD, moving_shape=(512, 512), soft=False)
     augmentation = GeometricTestTimeAugmentation(rotations_degrees=(0, 90, 180, 270))
@@ -173,10 +187,11 @@ def build_recipe(*, train_root: Path, roma_repository: Path, device: str) -> Fid
     )
 
     dice_refiner = ClassAwareDiceRefiner(
-        moving_shape=DICE_MOVING_SHAPE, class_weights=DICE_CLASS_WEIGHTS,
+        moving_shape=DICE_MOVING_SHAPE, class_weights=resolved_dice_class_weights,
         iterations=DICE_ITERATIONS, learning_rate=DICE_LEARNING_RATE,
         optimization_shape=DICE_OPTIMIZATION_SHAPE, device=resolved_device,
         regularization=DICE_REGULARIZATION, early_stopping_patience=DICE_EARLY_STOPPING_PATIENCE,
+        score_mode=dice_score_mode, precision_recall_beta=dice_precision_recall_beta,
     )
     no_refinement = NoRefinement()
 

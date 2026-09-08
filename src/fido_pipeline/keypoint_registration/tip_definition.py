@@ -209,3 +209,52 @@ class CorrectedTipDefiner(TipDefiner):
             point=final_point, success=True, source_channel=self.channel, source_candidate=chosen,
             excluded_candidates=excluded,
         )
+
+
+@dataclass(slots=True)
+class ForcepsAnchorDefiner(TipDefiner):
+    """Select a predicted junction (or an explicit tip-mean diagnostic).
+
+    Bilateral junction versus mask-extreme selection lives in forceps.geometry.
+    There is no centre-of-mass registration anchor or automatic local fallback.
+    """
+
+    strategy: str = "junction"  # junction | tip_mean
+
+    def define(self, keypoints: KeypointResult, mask: np.ndarray) -> TipResult:
+        if self.strategy == "junction":
+            candidates = keypoints.candidate_points("junction")
+            if not candidates:
+                return TipResult(None, False, "no_junction", source_channel="junction")
+            channel_index = keypoints.channel_names.index("junction")
+            heatmap = keypoints.heatmap[channel_index]
+            confidences = [float(heatmap[int(round(y)), int(round(x))]) for x, y in candidates]
+            best = int(np.argmax(confidences))
+            return TipResult(
+                candidates[best], True, source_channel="junction",
+                source_candidate=candidates[best],
+                excluded_candidates=[point for index, point in enumerate(candidates) if index != best],
+            )
+        if self.strategy == "tip_mean":
+            candidates = list(keypoints.candidate_points("tip"))
+            if len(candidates) < 2:
+                return TipResult(
+                    None, False, f"need_two_tips_got_{len(candidates)}", source_channel="tip",
+                    excluded_candidates=list(candidates),
+                )
+            if len(candidates) > 2:
+                channel_index = keypoints.channel_names.index("tip")
+                heatmap = keypoints.heatmap[channel_index]
+                candidates = sorted(
+                    candidates,
+                    key=lambda point: float(heatmap[int(round(point[1])), int(round(point[0]))]),
+                    reverse=True,
+                )[:2]
+            anchor = np.mean(np.stack(candidates), axis=0)
+            return TipResult(
+                anchor, True, source_channel="tip", source_candidate=anchor,
+                excluded_candidates=list(candidates),
+            )
+        raise ValueError(
+            "strategy must be 'junction' or 'tip_mean'"
+        )
