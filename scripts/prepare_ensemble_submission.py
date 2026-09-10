@@ -17,6 +17,7 @@ def main() -> None:
     parser.add_argument("--run-id", default="production_ensemble_01")
     parser.add_argument("--checkpoint", default="best.pt", choices=("best.pt", "final_ema.pt"))
     parser.add_argument("--threshold", type=float, default=.5)
+    parser.add_argument("--split-count", type=int, default=3)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--torch-hub", type=Path, required=True)
     args = parser.parse_args()
@@ -27,7 +28,7 @@ def main() -> None:
                 args.training_root / f"{args.run_id}__{modality}_{task}_convnext__split{split}",
                 architecture, args.checkpoint,
             )
-            for split in range(3)
+            for split in range(args.split_count)
         )
 
     specification = FourSpecialistSubmission(

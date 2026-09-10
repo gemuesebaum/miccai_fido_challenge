@@ -14,9 +14,10 @@ Three stages, applied in order:
 1. ``EndoilluminatorRemovalProcessor`` -- endoilluminator is rarely relevant
    and rare in the training data to begin with (CF presence_rate=0.86 but
    OCT presence_rate=0.01, per ``class_frequency_summary.json`` -- almost
-   never usably visible in OCT at all), so registering against it is more
-   likely to inject noise than signal. Removed bilaterally by default;
-   ``enabled=False`` restores the old behavior.
+   never usably visible in OCT at all), so registering against it can
+   inject more noise than signal in some cases. KEPT (not removed) by
+   default in ``PipelineRecipeV2`` -- ``enabled=True`` opts a specific
+   recipe/trial into removing it bilaterally instead.
 2. ``UnifiedObjectConsistencyProcessor`` -- the actual dilate -> discover
    components -> resolve identity (tools only, competing classes) ->
    largest-component-per-identity -> project back onto the ORIGINAL
@@ -87,9 +88,10 @@ def class_presence_thresholds(
 
 @dataclass(slots=True)
 class EndoilluminatorRemovalProcessor(MaskPairProcessor):
-    """Zero ``endoilluminator`` in both masks -- see module docstring for
-    why this is the default rather than an opt-in. ``enabled=False`` makes
-    this a no-op, for an easy A/B without removing the stage from a recipe."""
+    """Zero ``endoilluminator`` in both masks when enabled. Off by default
+    in ``PipelineRecipeV2`` (endoilluminator evidence is kept, not removed
+    bilaterally) -- ``enabled=True`` opts a specific recipe/trial back into
+    removing it, without removing this stage from the recipe entirely."""
 
     enabled: bool = True
     class_name: str = "endoilluminator"

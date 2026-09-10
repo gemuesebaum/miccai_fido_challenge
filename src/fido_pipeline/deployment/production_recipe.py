@@ -57,25 +57,27 @@ def production_pipeline_recipe(
     *, train_root: Path, roma_repository: Path | str = Path("external/romav2"),
     device: str = "auto", name: str = "production_ensemble_01",
     run_id: str = PRODUCTION_RUN_ID, checkpoint: str = PRODUCTION_CHECKPOINT,
-    threshold: float = PRODUCTION_THRESHOLD,
+    threshold: float = PRODUCTION_THRESHOLD, split_count: int = PRODUCTION_SPLIT_COUNT,
 ) -> FidoPipelineRecipe:
     """The exact recipe notebook 30 builds by hand -- ``run_id``'s four
-    3-split ensembles (cf/oct x vessel_ilm/tools_no_ilm), fed into
-    ``default_fido_pipeline_recipe`` with ``object_consistency``
+    ``split_count``-split ensembles (cf/oct x vessel_ilm/tools_no_ilm), fed
+    into ``default_fido_pipeline_recipe`` with ``object_consistency``
     postprocessing and no largest-component filtering.
 
     ``train_root``/``roma_repository``/``device`` are the only things every
     caller has legitimate reason to vary (where checkpoints/RoMa live,
-    which GPU); ``run_id``/``checkpoint``/``threshold`` exist for
-    comparing a different checkpoint generation (e.g. ``final_ema`` instead
-    of ``best``) without forking this function. Reassign any field on the
-    returned recipe afterwards, then call ``.build_pipeline()`` again to see
-    exactly that change (same convention as ``default_fido_pipeline_recipe``
-    itself documents).
+    which GPU); ``run_id``/``checkpoint``/``threshold``/``split_count``
+    exist for comparing a different checkpoint generation (e.g.
+    ``final_ema`` instead of ``best``, or a larger ensemble once more splits
+    have finished training) without forking this function. Reassign any
+    field on the returned recipe afterwards, then call ``.build_pipeline()``
+    again to see exactly that change (same convention as
+    ``default_fido_pipeline_recipe`` itself documents).
     """
     def ensemble(modality: str, task: str) -> SegmenterEnsembleSpec:
         return production_ensemble_spec(
-            train_root, modality, task, run_id=run_id, checkpoint=checkpoint, threshold=threshold,
+            train_root, modality, task, run_id=run_id, checkpoint=checkpoint,
+            threshold=threshold, split_count=split_count,
         )
 
     return default_fido_pipeline_recipe(

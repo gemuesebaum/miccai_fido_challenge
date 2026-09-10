@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Mapping
 
 import numpy as np
 
@@ -53,9 +54,13 @@ class PipelineRecipeV2:
     run_id: str = PRODUCTION_RUN_ID
     checkpoint: str = PRODUCTION_CHECKPOINT
     threshold: float = PRODUCTION_THRESHOLD
+    ensemble_split_count: int = 3
 
     # === Stage 1: endoilluminator removal ===
-    remove_endoilluminator: bool = True
+    # Defaults to KEEPING the endoilluminator (not removing it bilaterally) --
+    # flag-controlled so a specific recipe/trial can still opt into removing
+    # it, but that is no longer the standard behavior.
+    remove_endoilluminator: bool = False
 
     # === Stage 2: unified tool/ILM object consistency ===
     object_consistency_dilation_radius_px: int = 8
@@ -71,6 +76,39 @@ class PipelineRecipeV2:
     presence_relative_fraction: float = RELATIVE_FRACTION
     median_pixels_when_present: dict = field(default_factory=lambda: DEFAULT_MEDIAN_PIXELS_WHEN_PRESENT)
 
+    # === RoMa correspondence representation, for tool_guided_vessel/
+    # vessel_primary/the RoMa-similarity tool_only fallback/generic_fallback
+    # (whichever of these still call RoMa at all) ===
+    # "color": SemanticColorRepresentation (v1's own default -- each active
+    # class rendered in its own fixed color). "binary": BinaryUnionRepresentation
+    # (every active class unioned into one plain binary foreground mask, no
+    # per-class identity) -- validated this session to fix a numerical
+    # instability in tool_guided_vessel's Dice refinement (occasional
+    # exploded homographies) without hurting, and mildly helping, overall
+    # AUC. SemanticEndpointEvidenceFilter's same-class check reads the
+    # ORIGINAL per-class mask tensor, never the rendered representation, so
+    # this only changes what RoMa itself sees for matching.
+    roma_representation: str = "color"
+
+    # Overrides the shared ClassAwareDiceRefiner's class_weights (v1's own
+    # default: {"vessels": 7.32, "forceps": 1.0, "endoilluminator": 0.5,
+    # "cannula": 0.5}, ILM implicitly 1.0). None leaves v1's default
+    # untouched. Validated this session: {"vessels": 10.0, "ilm": 1.0,
+    # "forceps": 1.0, "endoilluminator": 1.0, "cannula": 1.0} (a plain 10:1
+    # vessel:everything-else ratio) outperformed both v1's own weights and
+    # an all-zero-except-vessels weighting, on the full 1214-case population
+    # with roma_representation="binary".
+    dice_class_weights: Mapping[str, float] | None = None
+
+    # When True, strips the gradient-based Dice refinement stage entirely
+    # from tool_guided_vessel/vessel_primary/generic_fallback, leaving
+    # RoMa's own RANSAC-fit homography/similarity transform as the final
+    # answer ("RoMa-only" registration -- no per-case pixel-level
+    # refinement pass at all). tool_only never had this refinement anyway
+    # (refine_tool_only="never"/follow_up_refiner=None), so this only
+    # changes the three branches that otherwise call ClassAwareDiceRefiner.
+    disable_dice_refinement: bool = False
+
     # === tool_only: dedicated cannula strategy (either beats plain
     # RoMa/similarity on the full 472-case cannula population) ===
     enable_cannula_keypoint_ray: bool = True
@@ -79,8 +117,12 @@ class PipelineRecipeV2:
     # RoMa/similarity). "pca_boundary": no tip-detection model at all --
     # segmentation-only PCA axis + boundary heuristic + radius-bounded
     # refinement (notebook 44's exploration, promoted to
-    # keypoint_registration.pca_boundary). Both remain independently
-    # buildable/packageable -- this only selects which one THIS recipe uses.
+    # keypoint_registration.pca_boundary). "keypoint_ray_then_pca_boundary":
+    # try tip-detection first, fall back to the PCA-boundary method (which
+    # only fails on a degenerate/empty mask -- rare) when tip detection
+    # itself fails, and only fall back to plain RoMa/similarity if THAT
+    # also fails. All three remain independently buildable/packageable --
+    # this only selects which one THIS recipe uses.
     cannula_tool_only_method: str = "keypoint_ray"
     cannula_cf_run_id: str = cannula.CF_RUN_ID
     cannula_oct_run_id: str = cannula.OCT_RUN_ID
@@ -157,6 +199,78 @@ def _build_cannula_pca_boundary_pipeline(recipe: PipelineRecipeV2):
     )
 
 
+def _apply_roma_representation(branches, roma_similarity_strategy, *, representation: str) -> int:
+    """Replace every RoMa correspondence provider's representation, in
+    place, across ``branches`` (plain ``RegistrationBranch``es wrapping a
+    ``MaskRegistrationPipeline``) plus the RoMa-similarity ``tool_only``
+    fallback strategy (reached separately since ``ToolOnlyBranchV2.pipeline``
+    is a ``ToolOnlyDispatchPipeline``, not a ``MaskRegistrationPipeline``).
+    ``representation="color"`` is a no-op (v1's own default, already what
+    every branch is built with). De-duplicates by object identity first,
+    since several branches share ONE provider (e.g. ``generic_fallback``
+    reuses ``vessel_primary``'s). Returns how many distinct providers were
+    patched, for diagnostics/logging."""
+    if representation == "color":
+        return 0
+    if representation != "binary":
+        raise ValueError(f"unknown roma_representation: {representation!r}")
+    from fido_pipeline.mask_registration import BinaryUnionRepresentation
+
+    patched: dict[int, object] = {}
+    for branch in (*branches,):
+        provider = getattr(branch.pipeline.recipe, "correspondence_provider", None)
+        if provider is not None and hasattr(provider, "representation"):
+            patched[id(provider)] = provider
+    default_provider = roma_similarity_strategy.pipeline.recipe.correspondence_provider
+    if hasattr(default_provider, "representation"):
+        patched[id(default_provider)] = default_provider
+    for provider in patched.values():
+        provider.representation = BinaryUnionRepresentation(threshold=0.5, moving_shape=(512, 512), soft=False)
+    return len(patched)
+
+
+def _apply_dice_class_weights(branches, class_weights: Mapping[str, float]) -> int:
+    """Replace every ``ClassAwareDiceRefiner``'s ``class_weights`` reachable
+    from ``branches``, in place, de-duplicated by object identity (v1's own
+    construction shares ONE refiner across tool_guided_vessel/vessel_primary).
+    Returns how many distinct refiner objects were patched."""
+    from fido_pipeline.mask_registration.refinement import ClassAwareDiceRefiner
+
+    patched: dict[int, ClassAwareDiceRefiner] = {}
+    for branch in branches:
+        refiner = getattr(branch.pipeline.recipe, "refiner", None)
+        if isinstance(refiner, ClassAwareDiceRefiner):
+            patched[id(refiner)] = refiner
+    for refiner in patched.values():
+        refiner.class_weights = dict(class_weights)
+    return len(patched)
+
+
+def _disable_dice_refinement(branches) -> int:
+    """Swap every branch's ``MaskRegistrationPipeline.recipe`` for a copy
+    with ``refiner=NoRefinement()`` -- leaves RoMa's own RANSAC-fit
+    transform as the final answer for that branch instead of running
+    gradient-based Dice refinement on top of it. ``MaskRegistrationRecipe``
+    is a frozen dataclass, so this replaces the recipe object (via
+    ``dataclasses.replace``) rather than mutating a field on it -- unlike
+    ``_apply_roma_representation``/``_apply_dice_class_weights``, which
+    mutate a field WITHIN an already-mutable provider/refiner object.
+    ``MaskRegistrationPipeline`` itself is a plain class (``self.recipe`` is
+    a normal attribute), so reassigning ``branch.pipeline.recipe`` is safe.
+    Returns how many branches were patched (branches already using
+    ``NoRefinement`` are skipped)."""
+    from fido_pipeline.mask_registration.refinement import NoRefinement
+
+    patched = 0
+    for branch in branches:
+        recipe = branch.pipeline.recipe
+        if isinstance(getattr(recipe, "refiner", None), NoRefinement):
+            continue
+        branch.pipeline.recipe = replace(recipe, refiner=NoRefinement())
+        patched += 1
+    return patched
+
+
 def build_registration_pipeline_v2(recipe: PipelineRecipeV2) -> "V2RegistrationPipeline":
     """Assemble the complete v2 pipeline: reuse v1's providers/tool_guided_vessel/
     vessel_primary verbatim, add the new preprocessing chain, the tool_only
@@ -164,6 +278,7 @@ def build_registration_pipeline_v2(recipe: PipelineRecipeV2) -> "V2RegistrationP
     v1_recipe = production_pipeline_recipe(
         train_root=recipe.train_root, roma_repository=recipe.roma_repository, device=recipe.device,
         run_id=recipe.run_id, checkpoint=recipe.checkpoint, threshold=recipe.threshold,
+        split_count=recipe.ensemble_split_count,
         name="v2_pipeline",
     )
     # v2 does its OWN, unified tool/ILM consistency at the MaskPair level
@@ -210,6 +325,15 @@ def build_registration_pipeline_v2(recipe: PipelineRecipeV2) -> "V2RegistrationP
                 pca_pipeline=_build_cannula_pca_boundary_pipeline(recipe),
                 fallback=roma_similarity_strategy,
             )
+        elif recipe.cannula_tool_only_method == "keypoint_ray_then_pca_boundary":
+            pca_fallback = CannulaPCABoundaryToolOnlyStrategy(
+                pca_pipeline=_build_cannula_pca_boundary_pipeline(recipe),
+                fallback=roma_similarity_strategy,
+            )
+            strategies["cannula"] = CannulaKeypointRayToolOnlyStrategy(
+                keypoint_pipeline=_build_cannula_keypoint_pipeline(recipe),
+                fallback=pca_fallback,
+            )
         else:
             raise ValueError(f"unknown cannula_tool_only_method: {recipe.cannula_tool_only_method!r}")
     tool_only_dispatch = ToolOnlyDispatchPipeline(strategies=strategies, default=roma_similarity_strategy)
@@ -223,6 +347,14 @@ def build_registration_pipeline_v2(recipe: PipelineRecipeV2) -> "V2RegistrationP
         follow_up_refiner=None,
         verbose=recipe.verbose,
     )
+    _apply_roma_representation(
+        (tool_guided_vessel, vessel_primary, generic_fallback_branch), roma_similarity_strategy,
+        representation=recipe.roma_representation,
+    )
+    if recipe.dice_class_weights is not None:
+        _apply_dice_class_weights((tool_guided_vessel, vessel_primary), recipe.dice_class_weights)
+    if recipe.disable_dice_refinement:
+        _disable_dice_refinement((tool_guided_vessel, vessel_primary, generic_fallback_branch))
     preprocessing = _build_preprocessing_chain(recipe)
     return V2RegistrationPipeline(
         fundus_mask_provider=fundus_provider, oct_mask_provider=oct_provider,
