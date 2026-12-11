@@ -14,7 +14,7 @@ already-best configuration.
 Usage:
     python scripts/benchmark_v2_pipeline_binary_dice10to1_cannula_chain_ensemble5.py \\
         --raw data/raw --train-root outputs/training \\
-        --output outputs/pipeline_benchmarks/<run_id>
+        --output outputs/benchmarks/<run_id>
 """
 
 from __future__ import annotations

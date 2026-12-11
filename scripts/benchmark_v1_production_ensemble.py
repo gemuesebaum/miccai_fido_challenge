@@ -22,7 +22,7 @@ the 9-branch (not 4-branch) decision tree.
 Usage:
     python scripts/benchmark_v1_production_ensemble.py \\
         --raw data/raw --train-root outputs/training \\
-        --output outputs/pipeline_benchmarks/<run_id>
+        --output outputs/benchmarks/<run_id>
 """
 
 from __future__ import annotations

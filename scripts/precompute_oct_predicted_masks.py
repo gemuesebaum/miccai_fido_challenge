@@ -41,9 +41,9 @@ from fido_pipeline.training.models import FundusHighResolutionToolExtentConvNeXt
 from fido_pipeline.training.semantic_mask_cache import SemanticMaskCache
 
 DEFAULT_SPLITS = (
-    "outputs/remote/training/production_ensemble_01__oct_tools_no_ilm_convnext__split0",
-    "outputs/remote/training/production_ensemble_01__oct_tools_no_ilm_convnext__split1",
-    "outputs/remote/training/production_ensemble_01__oct_tools_no_ilm_convnext__split2",
+    "outputs/training/production_ensemble_01__oct_tools_no_ilm_convnext__split0",
+    "outputs/training/production_ensemble_01__oct_tools_no_ilm_convnext__split1",
+    "outputs/training/production_ensemble_01__oct_tools_no_ilm_convnext__split2",
 )
 
 
