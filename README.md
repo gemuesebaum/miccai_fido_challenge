@@ -4,10 +4,6 @@ Team **gemuesebaum**: **4th place in Task 2** of the
 [FIDO Challenge](https://syntheseyes.com/blog/miccai-challenge-2026/), with a final score of
 **0.6819 AUC** (winner: 0.7357).
 
-This repository contains our solution to Task 2 of the *Fusion for Intelligent
-Decision-support in Ophthalmology* (FIDO) challenge, an official MICCAI 2026 challenge
-organized by SynthesEyes GmbH and ZEISS (Carl Zeiss Meditec AG).
-
 ## The challenge
 
 During ophthalmic surgery, two imaging modalities are typically acquired side by side: the
@@ -20,6 +16,12 @@ was scanned, and its vessels continue the vessels of the fundus image:
 
 <p align="center">
   <img src="docs/figures/task_ground_truth.jpg" width="85%" alt="Left: the OCT scan field on the fundus image. Right: the OCT en-face mapped into the fundus image with the ground truth">
+</p>
+
+Over a full sequence, the ground truth (left, cyan) and our prediction (right, yellow):
+
+<p align="center">
+  <img src="notebooks/demo/media/pred_vs_gt_scenario10.gif" width="100%" alt="Prediction vs ground truth over the 65 frames of Scenario 10">
 </p>
 
 ### The two modalities
@@ -133,24 +135,19 @@ work, not a test result.
 
 ## Demo notebooks
 
-[`notebooks/demo`](notebooks/demo) walks through the project in five notebooks that run on
-a CPU: the challenge and the data, segmentation, matching the masks, the full pipeline,
-and the prediction-vs-ground-truth video above. The README figures are written by
-[`scripts/make_readme_figures.py`](scripts/make_readme_figures.py).
+The five notebooks in [`notebooks/demo`](notebooks/demo) give a more detailed walkthrough of
+the challenge, the data and, above all, our approach.
 
 ## Data
 
-This repository **does not contain or redistribute any challenge data.** The dataset belongs
-to SynthesEyes GmbH and is released under CC BY-NC-ND (see the challenge's
-[terms](https://github.com/SynthesEyes-GmbH/fido)). It was handed out after registering for
-the challenge. **As of December 2026 the registration form no longer accepts responses and
-the data is not publicly downloadable**, so the code below cannot be run without it. The
-organizers can be reached at fido@syntheseyes.com.
+This repository does not contain the challenge data. The dataset is provided by SynthesEyes
+GmbH under CC BY-NC-ND and was available after registering for the
+[FIDO Challenge](https://github.com/SynthesEyes-GmbH/fido). The challenge ended in September
+2026, so registering to get the data is likely no longer possible.
 
 ## Setup and reproduction
 
-Requires Python 3.11 and [uv](https://docs.astral.sh/uv/). Training needs a CUDA GPU; the
-demo notebooks and the tests run on a CPU.
+Requires Python 3.11 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync --extra training --extra notebook --extra dev
@@ -184,10 +181,6 @@ python scripts/test_fido_submission.py --submission fido_task2.zip
 
 The v1 submission uses splits 0–2. The scripts for version 2 (`*_v2_*`,
 `*tool_keypoints*`) are included, but it is not needed to reproduce the submission.
-
-Tests: `pytest` runs the fast suite on synthetic data in seconds. `pytest -m slow`
-additionally trains each production model for one epoch on real frames (needs
-`data/raw`, about 10 minutes on a CPU).
 
 ## Acknowledgements
 
