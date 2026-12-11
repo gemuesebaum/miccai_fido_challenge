@@ -11,3 +11,10 @@ __pycache__/
 .pytest_cache/
 .venv/
 .venv-fido/
+
+# Presentation notebooks: regenerable per-case caches
+notebooks/presentation/cache/
+
+# Cluster job scripts are not part of this repository
+*.slurm
+scripts/remote/

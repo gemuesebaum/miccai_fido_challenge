@@ -1,4 +1,4 @@
-# MICCAI FIDO registration track
+# Development notes (technical, to be reworked)
 
 This directory is a standalone experimental project for FIDO Task 2. It must
 not import code, configuration, or data models from REMPE++. External research
