@@ -219,7 +219,7 @@ class RecipeBenchmarkRunner:
 
 
 def environment_metadata() -> dict:
-    """Capture enough execution context to interpret remote timings."""
+    """Capture enough execution context to interpret timings."""
     metadata = {
         "hostname": platform.node(),
         "platform": platform.platform(),

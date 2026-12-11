@@ -111,7 +111,7 @@ class ToolKeypointDataset(Dataset):
 
     Deliberately never calls ``FidoDataset.load()``, which unconditionally
     reads (and requires) the full raw OCT volume even for a CF-only sample:
-    on the remote cluster, raw OCT volumes are pruned once
+    on machines where raw OCT volumes are pruned once
     ``oct_projections_mean_std_max`` is built (see
     ``scripts/cache_oct_projections_and_prune.py``), so that path raises for
     every case. CF reads only ``Stereo Left/<frame>/microscope.png``; OCT
@@ -317,8 +317,7 @@ class ToolKeypointDataset(Dataset):
         1. With probability ``self.occlusion_probability``, blank a random
            ``occlusion_size_min``..``occlusion_size_max`` square around
            EVERY currently-present tip point (a tool almost never co-occurs
-           with another -- see this session's own 0/1214 forceps+cannula
-           co-occurrence measurement -- so in practice this is "the" tip,
+           with another -- forceps and cannula co-occur in 0 of 1214 frames -- so in practice this is "the" tip,
            not "a" tip), removing those tip points (and any junction point
            the same region happens to also cover) from the returned
            entries -- this is the actual negative-example manufacturing.

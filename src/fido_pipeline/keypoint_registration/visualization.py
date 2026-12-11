@@ -1,6 +1,5 @@
 """Plotting functions consuming a ``PipelineResult`` (and the ``FidoCase`` it
-came from) -- the same plots built ad hoc in notebook 40, now reusable
-across any case/configuration without re-deriving anything by hand.
+came from), reusable across any case/configuration without re-deriving anything by hand.
 
 Deliberately plain functions, not a class -- a ``PipelineResult`` already
 carries every intermediate value these need; there is no additional state

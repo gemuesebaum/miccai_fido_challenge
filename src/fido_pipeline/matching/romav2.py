@@ -61,11 +61,12 @@ class RoMaV2Matcher(Matcher):
                 if error.name and error.name != "romav2":
                     raise ModuleNotFoundError(
                         f"RoMaV2 was found, but its dependency '{error.name}' is missing "
-                        f"from {sys.executable}. Run scripts/create_fido_env.sh or install "
-                        "the project's roma extra in this interpreter."
+                        f"from {sys.executable}. Install the project's pipeline extra "
+                        "(uv sync --extra pipeline)."
                     ) from error
                 raise ImportError(
-                    "Install RoMaV2 or pass repository=Path('external/romav2')."
+                    "RoMaV2 not found: run scripts/setup_external.py romav2 "
+                    "or pass repository=Path('external/romav2')."
                 ) from error
             model = RoMaV2()
         self.model = model

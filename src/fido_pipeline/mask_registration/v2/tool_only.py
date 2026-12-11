@@ -29,7 +29,7 @@ from time import perf_counter
 import numpy as np
 
 from fido_pipeline.data.models import FidoCase
-from fido_pipeline.keypoint_registration import CorrectedTipDefiner, ToolKeypointRegistrationPipeline
+from fido_pipeline.keypoint_registration import ToolKeypointRegistrationPipeline
 from fido_pipeline.keypoint_registration.pca_boundary import PCABoundaryCannulaPipeline
 from fido_pipeline.registration.baseclass import RegistrationResult
 
@@ -73,12 +73,10 @@ class RomaSimilarityToolOnlyStrategy(ToolOnlyRegistrationStrategy):
 
 @dataclass(slots=True)
 class CannulaKeypointRayToolOnlyStrategy(ToolOnlyRegistrationStrategy):
-    """Validated this session: tip-crop keypoint detection (CF: image-input;
+    """Validated on the full benchmark: tip-crop keypoint detection (CF: image-input;
     OCT: mask-input) -> skeleton-ray axis estimate -> tip+axis+Tversky
     registrar with ``registration_freedom='rotation'``, ``rotation_range_deg=5``,
-    ``score_mode='precision_recall'``, ``tversky_beta=0.25`` (NOT called
-    "tversky" in any of this session's own reporting -- precision/recall
-    weighted is the accurate name; the class/method names below are the
+    ``score_mode='precision_recall'``, ``tversky_beta=0.25`` (precision/recall weighted is the accurate name; the class/method names below are the
     library's, not new terminology). Falls back to ``fallback`` whenever tip
     detection itself fails on either modality (``result.success=False``) --
     the same 1.7% failure rate measured against the full 472-case cannula
@@ -134,8 +132,7 @@ class CannulaPCABoundaryToolOnlyStrategy(ToolOnlyRegistrationStrategy):
     boundary heuristic for the tip, and a radius-bounded PCA refit (grown
     from the tip, capped at the image boundary) to correct the tool
     direction before scale/rotation optimization (see
-    ``keypoint_registration.pca_boundary``, promoted from notebook 44's
-    exploration). Selected via ``PipelineRecipeV2.cannula_tool_only_method
+    ``keypoint_registration.pca_boundary``). Selected via ``PipelineRecipeV2.cannula_tool_only_method
     = "pca_boundary"`` -- coexists with, and never replaces,
     ``CannulaKeypointRayToolOnlyStrategy``; both remain independently
     selectable so either can be built/benchmarked/packaged on demand.

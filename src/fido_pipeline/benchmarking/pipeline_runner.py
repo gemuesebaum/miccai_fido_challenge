@@ -24,7 +24,7 @@ class ChallengePipelineBenchmarkRunner:
 
     The only required pipeline contract is ``predict(oct_volume, fundus_image)``
     returning either a result with ``homography`` or a 3x3 homography directly.
-    One JSONL record is flushed after every case, making long remote runs safely
+    One JSONL record is flushed after every case, making long runs safely
     resumable and keeping evaluation independent of model architecture.
     """
 
@@ -37,7 +37,7 @@ class ChallengePipelineBenchmarkRunner:
         # dataset overrides the default FidoDataset(raw_root) -- must expose
         # ``.references`` and ``.load(reference) -> FidoCase``. Used e.g. when
         # raw OCT volumes are unavailable and a precomputed projection cache
-        # must be substituted (see scripts/benchmark_final_pipeline.py).
+        # must be substituted (see benchmarking.projection_cache).
         self.dataset = FidoDataset(raw_root) if dataset is None else dataset
         self.output = Path(output_directory)
         self.name = str(name)

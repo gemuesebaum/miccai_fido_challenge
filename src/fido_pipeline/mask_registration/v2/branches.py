@@ -1,5 +1,5 @@
 """The v2 branch set: 3 branches instead of v1's 9, plus one true always-match
-fallback -- see this session's own discussion for why the other 6 are gone:
+fallback. The other 6 were dropped:
 
 - ``multi_tool_paired_vessel``/``multi_tool_paired``/``multi_tool_ambiguous_vessel``/
   ``multi_tool_ambiguous`` all key off "more than one tool component

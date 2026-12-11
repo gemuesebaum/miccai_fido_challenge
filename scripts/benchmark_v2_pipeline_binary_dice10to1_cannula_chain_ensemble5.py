@@ -22,8 +22,8 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from benchmark_final_pipeline import ProjectionCacheFidoDataset, use_precomputed_oct_projections
-from benchmark_v2_pipeline import V2ChallengePipelineBenchmarkRunner
+from fido_pipeline.benchmarking import ProjectionCacheFidoDataset, use_precomputed_oct_projections
+from fido_pipeline.benchmarking.v2_runner import V2ChallengePipelineBenchmarkRunner
 
 from fido_pipeline.benchmarking import json_safe
 from fido_pipeline.mask_registration.v2.recipe import PipelineRecipeV2, build_registration_pipeline_v2

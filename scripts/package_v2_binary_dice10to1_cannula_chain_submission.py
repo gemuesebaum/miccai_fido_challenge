@@ -5,7 +5,7 @@ THREE-LEVEL cannula ``tool_only`` fallback chain instead of the usual
 two-level one (see ``submission/inference_v2_binary_dice10to1_cannula_chain.py``):
 
     keypoint-ray tip detection
-      -> (on failure) PCA-boundary (notebook 44's segmentation-only method,
+      -> (on failure) PCA-boundary (segmentation-only method,
          no tip-detection model, fails only on a degenerate/empty mask)
       -> (on failure) plain RoMa/similarity fit
 

@@ -12,8 +12,10 @@ __pycache__/
 .venv/
 .venv-fido/
 
-# Presentation notebooks: regenerable per-case caches
-notebooks/presentation/cache/
+# Demo notebooks: regenerable per-case caches
+notebooks/demo/cache/
+# MP4 copies of the README GIFs (for slides); written by notebooks 01 and 05
+notebooks/demo/media/*.mp4
 
 # Cluster job scripts are not part of this repository
 *.slurm

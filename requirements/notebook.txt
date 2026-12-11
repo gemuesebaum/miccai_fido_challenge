@@ -1,6 +1,0 @@
-ipykernel>=6.29
-jupyterlab>=4.2
-matplotlib>=3.10,<3.11
-nbformat>=5.10
-pytest>=8
-

@@ -8,17 +8,15 @@ be trained on the same (predicted, imperfect) mask distribution they'll see
 at deployment, not just GT.
 
 Loads all three ``production_ensemble_01__oct_tools_no_ilm_convnext__split{0,1,2}``
-checkpoints directly (same architecture-from-config approach validated in
-notebook 36 -- NOT ``OCTSegmentationInferenceEngine``, which hardcodes the
-wrong architecture/projection preset for this checkpoint family), averages
+checkpoints directly (architecture taken from each checkpoint's config), averages
 their sigmoid probabilities per case, thresholds with the mean of the three
 checkpoints' own calibrated per-class thresholds (``thresholds.json``), and
 saves via ``SemanticMaskCache`` (same bit-packed format as the GT cache) so
 the training script can load either cache interchangeably.
 
 Reads OCT input from the precomputed projection cache
-(``oct_projections_mean_std_max``), not raw OCT volumes -- those are pruned
-on the remote cluster once that cache exists (see ``ToolKeypointDataset``'s
+(``oct_projections_mean_std_max``), not raw OCT volumes -- those may be pruned
+once that cache exists (see ``ToolKeypointDataset``'s
 docstring), so this must never call ``FidoDataset.load()``.
 
 Usage:

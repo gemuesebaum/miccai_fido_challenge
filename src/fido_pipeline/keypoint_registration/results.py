@@ -92,7 +92,7 @@ class RegistrationFit:
 
     ``scale_grid``/``scale_score_grid`` is the Tversky-vs-scale curve at
     shift=0/rotation-offset=0 (always computed, regardless of which of the
-    two wiggle dimensions are enabled) -- notebook 34/40's original plot.
+    two wiggle dimensions are enabled).
     ``shift_grid``/``shift_score_grid`` (None unless anchor sliding is
     enabled, ``anchor_slide_bound_px>0``) is the best-over-scale Tversky at
     each tried anchor shift, holding rotation offset at 0.

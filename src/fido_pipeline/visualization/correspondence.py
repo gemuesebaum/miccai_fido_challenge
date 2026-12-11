@@ -60,14 +60,21 @@ class CorrespondenceVisualizer:
         figure_size: tuple[float, float] = (15.0, 7.0),
         fixed_title: str = "Microscope",
         moving_title: str = "En-face OCT",
+        fixed_region: tuple[int, int, int, int] | None = None,
+        show_selection_in_title: bool = True,
         save_path: str | Path | None = None,
         display: bool = True,
-    ) -> Figure:
+    ) -> Figure | None:
         """Plot a selected match subset on two panels.
 
         ``quality`` returns the highest confidences; ``spatial`` balances a
         grid; and ``fps`` performs farthest-point sampling in the joint,
         image-size-normalized fixed/moving coordinate space.
+
+        ``fixed_region`` (x0, y0, x1, y1) shows only that window of the fixed
+        image, enlarged to the panel, and draws only matches that fall inside it.
+        The figure is returned when ``display`` is false; once displayed it is
+        not returned, so a notebook does not render it twice.
         """
         result = matches or self.matches
         if result is None:
@@ -91,7 +98,13 @@ class CorrespondenceVisualizer:
             confidence_threshold=confidence_threshold,
             seed=seed,
         )
-        fixed = result.points_fixed[indices]
+        fixed_image = self.fixed_image
+        if fixed_region is not None:
+            x0, y0, x1, y1 = fixed_region
+            inside = np.all((result.points_fixed[indices] >= (x0, y0)) & (result.points_fixed[indices] < (x1, y1)), axis=1)
+            indices = indices[inside]
+            fixed_image = fixed_image[y0:y1, x0:x1]
+        fixed = result.points_fixed[indices] - (0 if fixed_region is None else np.array(fixed_region[:2]))
         moving = result.points_moving[indices]
         confidence = result.confidence[indices]
         colors, mappable = self._colors(
@@ -100,10 +113,10 @@ class CorrespondenceVisualizer:
 
         figure, axes = plt.subplots(1, 2, figsize=figure_size, squeeze=False)
         left, right = axes[0]
-        self._panel(left, self.fixed_image, fixed, indices, colors, point_size, show_labels)
+        self._panel(left, fixed_image, fixed, indices, colors, point_size, show_labels)
         self._panel(right, self.moving_image, moving, indices, colors, point_size, show_labels)
         left.set_title(f"{fixed_title} · {len(indices)}/{len(result.confidence)}")
-        right.set_title(f"{moving_title} · {selection}")
+        right.set_title(f"{moving_title} · {selection}" if show_selection_in_title else moving_title)
         if show_lines:
             for point_fixed, point_moving, color in zip(fixed, moving, colors, strict=True):
                 figure.add_artist(ConnectionPatch(
@@ -122,6 +135,7 @@ class CorrespondenceVisualizer:
             figure.savefig(target, dpi=180, bbox_inches="tight")
         if display:
             plt.show()
+            return None
         return figure
 
     def select_indices(

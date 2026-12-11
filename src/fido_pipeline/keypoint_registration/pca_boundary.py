@@ -4,18 +4,16 @@ refit (grown from the tip, capped at the image boundary) to correct the
 main-tool direction used for rotation alignment. No tip-detection model at
 all -- only the shared production segmentation ensemble.
 
-Promoted from notebook 44's own exploration (validated there, case by
-case) into a proper, reusable, class-based pipeline for full-population
-benchmarking. Deliberately its OWN small pipeline class rather than a
+Deliberately its OWN small pipeline class rather than a
 drop-in ``TipDefiner``/``RayEstimator`` pair for
 ``ToolKeypointRegistrationPipeline``: that pipeline's OCT branch defines
 the tip on the NATIVE (pre-flip) mask and only remaps the resulting POINT
 into working space afterward -- correct for a real keypoint model trained
 on native orientation, but wrong here, since the boundary heuristic reads
 which edge of the frame the tool visibly enters, and the horizontal flip
-between native and working space changes that. Notebook 44 computed the
-whole heuristic directly on the already-flipped WORKING mask for both
-modalities; this module reproduces exactly that.
+between native and working space changes that. The whole heuristic is
+therefore computed directly on the already-flipped WORKING mask for both
+modalities.
 """
 
 from __future__ import annotations
@@ -234,7 +232,7 @@ class PCABoundaryCannulaPipeline:
         # `mask_native` is a true-orientation view, kept only as a diagnostic
         # (unlike the real pipeline, no keypoint model consumes it here).
         # `mask_working` is built directly from the raw deployed-orientation
-        # mask via a single resize, matching notebook 44 exactly.
+        # mask via a single resize.
         mask_native = self.oct_segmenter.tool_mask(prediction, self.tool_name)
         mask_deployed = self.oct_segmenter.tool_mask(prediction, self.tool_name, native_orientation=False)
         native_height, native_width = mask_deployed.shape

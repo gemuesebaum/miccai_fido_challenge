@@ -7,7 +7,7 @@ cannula ``tool_only`` fallback chain (``cannula_tool_only_method=
 "keypoint_ray_then_pca_boundary"``) instead of the usual two-level one:
 
     keypoint-ray tip detection
-      -> (on failure) PCA-boundary (no tip-detection model, notebook 44)
+      -> (on failure) PCA-boundary (no tip-detection model)
       -> (on failure) plain RoMa/similarity
 
 Unlike the earlier binary-mask/dice-10to1 ablation scripts, this one needs
@@ -32,8 +32,8 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from benchmark_final_pipeline import ProjectionCacheFidoDataset, use_precomputed_oct_projections
-from benchmark_v2_pipeline import V2ChallengePipelineBenchmarkRunner
+from fido_pipeline.benchmarking import ProjectionCacheFidoDataset, use_precomputed_oct_projections
+from fido_pipeline.benchmarking.v2_runner import V2ChallengePipelineBenchmarkRunner
 
 from fido_pipeline.benchmarking import json_safe
 from fido_pipeline.mask_registration.v2.recipe import PipelineRecipeV2, build_registration_pipeline_v2

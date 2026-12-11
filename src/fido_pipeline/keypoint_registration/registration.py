@@ -1,13 +1,12 @@
 """Tip pins translation, axis pins rotation, Tversky picks the free scale
 (and optionally a small anchor slide along the ray AND/OR a small rotation
-offset around the axis-derived angle) -- notebook 34's constrained-
-similarity idea, generalized to predicted (not GT) tip+ray, plus two
+offset around the axis-derived angle) -- a constrained similarity
+transform, using to predicted (not GT) tip+ray, plus two
 independent +/-N relaxations of the two "pinned" constraints.
 
 ``anchor_slide_bound_px<=0`` and/or ``rotation_range_deg<=0`` collapse the
 corresponding dimension to a single fixed point (shift=0 and/or dtheta=0)
-with no extra branching -- both-zero reproduces notebook 34's exact-pin
-version exactly; either alone reproduces the single-dimension search; both
+with no extra branching -- both zero gives the exact-pin version; either alone reproduces the single-dimension search; both
 nonzero jointly searches a (scale, shift, dtheta) grid.
 """
 
@@ -49,7 +48,7 @@ class TipAxisTverskyRegistrar(Registrar):
     tversky_beta: float = 0.0
     scale_search_bounds: tuple[float, float] = (0.1, 3.0)
     scale_grid_size: int = 600
-    anchor_slide_bound_px: float = 0.0    # 0 disables sliding -- exact tip-pin, matches notebook 34's version
+    anchor_slide_bound_px: float = 0.0    # 0 disables sliding -- exact tip-pin
     anchor_slide_grid_size: int = 41      # odd, so 0 is an exact grid point -- ~0.5px resolution over the full +/- bound
     rotation_range_deg: float = 0.0       # 0 disables rotation wiggle -- exact axis-derived rotation
     rotation_grid_size: int = 21          # odd, so 0 is an exact grid point

@@ -4,7 +4,7 @@ representation + 10:1 vessel-weighted Dice refinement (same as
 ``tool_only`` fallback chain instead of the usual two-level one:
 
     keypoint-ray tip detection
-      -> (on failure) PCA-boundary (notebook 44's segmentation-only
+      -> (on failure) PCA-boundary (segmentation-only
          PCA-axis + boundary-heuristic method -- no tip-detection model,
          fails only on a degenerate/empty mask, which is rare)
       -> (on failure) plain RoMa/similarity fit

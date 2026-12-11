@@ -4,10 +4,6 @@ from .baseclass import (
 )
 from .bundle import SubmissionBundleBuilder
 from .factory import SubmissionPipelineFactory
-from .integration import (
-    IntegrationTestResult, SegmentationTestResult, PipelineIntegrationVisualizer,
-    TrainedPipelineIntegrationTester,
-)
 from .models import FidoPipelineResult, MaskPrediction
 from .pipeline import FidoRegistrationPipeline
 from .pipeline_recipe import (
@@ -25,23 +21,42 @@ from .providers import (
     SemanticMaskProvider, ToolConsistencyProbabilityPostprocessor,
     TorchSegmentationPredictor,
 )
-from .run_catalog import TrainingRunCatalog
 from .submission import FidoSubmissionPreparer, FourSpecialistSubmission, SpecialistRun
 
 __all__ = [
-    "FidoPipelineRecipe", "SegmenterEnsembleSpec", "SegmenterSpec",
-    "default_fido_pipeline_recipe", "default_registration_branches",
-    "FidoPipelineResult", "FidoRegistrationPipeline", "FundusPreprocessor",
-    "CompositeMaskProvider", "MaskPrediction", "MaskProvider", "MeanProbabilityMerger", "ModalityPreprocessor",
-    "OCTProjectionPreprocessor", "PrecomputedOCTProjectionPreprocessor",
-    "ProbabilityMerger", "ProbabilityPostprocessor", "ProbabilityPredictor",
-    "PassthroughProbabilityPostprocessor", "ToolConsistencyProbabilityPostprocessor",
-    "SemanticMaskProvider", "TorchSegmentationPredictor",
-    "SubmissionBundleBuilder", "SubmissionPipelineFactory",
-    "IntegrationTestResult", "SegmentationTestResult", "PipelineIntegrationVisualizer",
-    "TrainedPipelineIntegrationTester", "TrainingRunCatalog",
-    "FidoSubmissionPreparer", "FourSpecialistSubmission", "SpecialistRun",
-    "PRODUCTION_RUN_ID", "PRODUCTION_CHECKPOINT", "PRODUCTION_THRESHOLD", "PRODUCTION_SPLIT_COUNT",
-    "PRODUCTION_POSTPROCESSING", "PRODUCTION_KEEP_LARGEST_COMPONENT",
-    "production_ensemble_spec", "production_pipeline_recipe",
+    "FidoPipelineRecipe",
+    "SegmenterEnsembleSpec",
+    "SegmenterSpec",
+    "default_fido_pipeline_recipe",
+    "default_registration_branches",
+    "FidoPipelineResult",
+    "FidoRegistrationPipeline",
+    "FundusPreprocessor",
+    "CompositeMaskProvider",
+    "MaskPrediction",
+    "MaskProvider",
+    "MeanProbabilityMerger",
+    "ModalityPreprocessor",
+    "OCTProjectionPreprocessor",
+    "PrecomputedOCTProjectionPreprocessor",
+    "ProbabilityMerger",
+    "ProbabilityPostprocessor",
+    "ProbabilityPredictor",
+    "PassthroughProbabilityPostprocessor",
+    "ToolConsistencyProbabilityPostprocessor",
+    "SemanticMaskProvider",
+    "TorchSegmentationPredictor",
+    "SubmissionBundleBuilder",
+    "SubmissionPipelineFactory",
+    "FidoSubmissionPreparer",
+    "FourSpecialistSubmission",
+    "SpecialistRun",
+    "PRODUCTION_RUN_ID",
+    "PRODUCTION_CHECKPOINT",
+    "PRODUCTION_THRESHOLD",
+    "PRODUCTION_SPLIT_COUNT",
+    "PRODUCTION_POSTPROCESSING",
+    "PRODUCTION_KEEP_LARGEST_COMPONENT",
+    "production_ensemble_spec",
+    "production_pipeline_recipe",
 ]

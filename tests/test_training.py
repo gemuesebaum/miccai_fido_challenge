@@ -3,20 +3,27 @@ import pytest
 
 from fido_pipeline.training import (
     ExclusiveClassSegmentationLoss,
-    FundusSegmentationAugmentation, InMemoryNativeFundusDataset,
-    InMemoryNativeOCTProjectionDataset, InMemoryOCTProjectionDataset,
-    MultilabelSegmentationLoss, OCTTarget,
-    OCTAugmentationConfiguration, OCTSegmentationAugmentation,
-    OCTTargetGenerator, OCTTargetStore, RawMicroscopeAnnotationReader,
-    OCTSegmentationInferenceEngine, TrainingRunMonitor, apply_projection_mode,
-    SegmentationTrainer, TrainerConfiguration, presence_balanced_sampler,
+    FundusSegmentationAugmentation,
+    InMemoryNativeFundusDataset,
+    InMemoryNativeOCTProjectionDataset,
+    InMemoryOCTProjectionDataset,
+    MultilabelSegmentationLoss,
+    OCTTarget,
+    OCTAugmentationConfiguration,
+    OCTSegmentationAugmentation,
+    OCTTargetGenerator,
+    OCTTargetStore,
+    RawMicroscopeAnnotationReader,
+    TrainingRunMonitor,
+    apply_projection_mode,
+    presence_balanced_sampler,
     TipZoomCropd,
     ToolConsistencyDiagnostics,
     ToolObjectConsistencyPostprocessor,
     SegmentationInferenceEngine,
-    TrainingAugmentationAnalyzer, TargetSubsetDataset,
-    SpecialistTrainingPairAnalyzer,
-    grouped_scenario_split, grouped_scenario_train_validation_test_split,
+    TargetSubsetDataset,
+    grouped_scenario_split,
+    grouped_scenario_train_validation_test_split,
     hybrid_scenario_train_validation_test_split,
 )
 from test_fido_dataset import build_case
@@ -187,23 +194,6 @@ def test_hybrid_split_samples_validation_from_every_development_scenario():
     }
 
 
-def test_specialist_explicit_case_ids_may_cross_stored_splits():
-    analyzer = object.__new__(SpecialistTrainingPairAnalyzer)
-    analyzer.vessel_metadata = {
-        "training_case_ids": ["Scenario_01_00001"],
-        "validation_case_ids": ["Scenario_02_00001"],
-        "test_case_ids": ["Scenario_10_00001"],
-    }
-    selected = analyzer._select_cases(
-        "test", 1, ["Scenario_01_00001", "Scenario_02_00001"], 0,
-    )
-    assert selected == ("Scenario_01_00001", "Scenario_02_00001")
-    sampled = analyzer._select_cases("all", 3, None, 0)
-    assert set(sampled) == {
-        "Scenario_01_00001", "Scenario_02_00001", "Scenario_10_00001",
-    }
-
-
 def test_fixed_and_learned_projection_shapes():
     torch = pytest.importorskip("torch")
     from fido_pipeline.training.models.oct import (
@@ -309,7 +299,8 @@ def test_projection_input_modes_repeat_the_requested_channel():
     torch = pytest.importorskip("torch")
     image = torch.stack(tuple(torch.full((3, 4), value) for value in (1., 2., 3.)))[None]
     assert torch.equal(apply_projection_mode(image, "all"), image)
-    for mode, value in (("std_repeated", 1), ("mean_repeated", 2), ("p10_repeated", 3)):
+    # channel order of the "mean_std_max" preset: 0 = mean, 1 = std, 2 = max
+    for mode, value in (("mean_repeated", 1), ("std_repeated", 2), ("max_repeated", 3)):
         result = apply_projection_mode(image, mode)
         assert result.shape == image.shape
         assert torch.all(result == value)
@@ -370,25 +361,6 @@ def test_fundus_augmentation_preserves_joint_contract():
     assert output.shape == (2, 3, 512, 512)
     assert warped_target.shape == (2, 5, 512, 512)
     assert warped_valid.shape == (2, 1, 512, 512)
-
-
-def test_cpu_oct_inference_returns_named_native_probabilities():
-    torch = pytest.importorskip("torch")
-    from fido_pipeline.data import FidoCase, VolumeGeometry
-
-    model = torch.nn.Conv2d(3, 5, 1)
-    case = FidoCase(
-        "case", np.random.default_rng(2).integers(0, 255, (8, 12, 16), dtype=np.uint8),
-        np.zeros((20, 24, 3), dtype=np.uint8),
-        geometry=VolumeGeometry(axis_order=("slow_scan", "axial", "fast_scan")),
-    )
-    result = OCTSegmentationInferenceEngine(
-        model=model, device="cpu", output_shape=(32, 40)
-    ).predict(case)
-    assert result.probability.shape == (5, 32, 40)
-    assert result.native_probability.shape == (5, 8, 16)
-    assert result.class_names[0] == "vessels"
-    assert result.device == "cpu"
 
 
 def test_training_monitor_writes_portable_jsonl(tmp_path):
@@ -540,17 +512,6 @@ def test_vessel_only_elastic_never_deforms_tool_patches():
     result = transform(sample)
     assert torch.equal(result["input"], sample["input"])
     assert torch.equal(result["target"], sample["target"])
-
-
-def test_augmentation_analyzer_case_selection_is_reproducible():
-    analyzer = object.__new__(TrainingAugmentationAnalyzer)
-    analyzer.seed = 17
-    analyzer.case_ids = tuple(f"case_{index}" for index in range(10))
-    first = analyzer.selected_case_ids(4)
-    second = analyzer.selected_case_ids(4)
-    assert first == second
-    assert analyzer.selected_case_ids(indices=(2, 7)) == ("case_2", "case_7")
-    assert analyzer.selected_case_ids(case_ids=("case_4",)) == ("case_4",)
 
 
 def test_high_resolution_convnext_produces_native_logits_and_auxiliaries():

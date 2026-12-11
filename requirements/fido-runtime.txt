@@ -1,5 +1,0 @@
-# Installed by Codabench before importing inference.py.
-# Do not add numpy or torch: FIDO's base image already provides them.
-opencv-python-headless==4.11.0.86
-Pillow==11.0.0
-

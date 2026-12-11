@@ -1,7 +1,6 @@
 """Local, tip-anchored ray direction estimate.
 
-Deliberately NOT the whole-skeleton median/PCA axis notebook 34 used for
-GT tips -- a local estimate right at the tip is meant to capture the
+Deliberately NOT a whole-skeleton median/PCA axis -- a local estimate right at the tip is meant to capture the
 tool's LOCAL orientation, which matters more than the whole tool's average
 axis when the tool is even slightly curved.
 

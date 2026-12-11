@@ -3,7 +3,6 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from fido_pipeline.data import FidoCase, VolumeGeometry
 from fido_pipeline.enface import ProjectionGenerator, ProjectionSpec
 from fido_pipeline.matching import (
     ConfidenceThresholdCorrespondenceFilter,

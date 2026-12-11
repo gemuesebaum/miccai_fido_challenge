@@ -1,9 +1,14 @@
 import numpy as np
 
 from fido_pipeline.deployment import (
-    CompositeMaskProvider, FidoRegistrationPipeline, FundusPreprocessor, MaskPrediction,
-    MeanProbabilityMerger, PipelineIntegrationVisualizer,
-    OCTProjectionPreprocessor, ProbabilityPredictor, SemanticMaskProvider,
+    CompositeMaskProvider,
+    FidoRegistrationPipeline,
+    FundusPreprocessor,
+    MaskPrediction,
+    MeanProbabilityMerger,
+    OCTProjectionPreprocessor,
+    ProbabilityPredictor,
+    SemanticMaskProvider,
     TorchSegmentationPredictor,
 )
 from fido_pipeline.mask_registration.models import MaskRegistrationResult
@@ -157,15 +162,3 @@ def test_registration_consumes_displayed_masks_not_overlapping_raw_probabilities
     assert registration.pair.metadata["registration_mask_source"] == "thresholded_object_consistent_masks"
 
 
-def test_correspondence_visualizer_accepts_different_mask_shapes():
-    import matplotlib.pyplot as plt
-    figure, axis = plt.subplots()
-    PipelineIntegrationVisualizer._show_correspondences(
-        axis,
-        np.zeros((1024, 1024), np.float32),
-        np.zeros((512, 512), np.float32),
-        None,
-        100,
-    )
-    assert axis.images[0].get_array().shape == (1024, 1536)
-    plt.close(figure)

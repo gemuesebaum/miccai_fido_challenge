@@ -11,8 +11,7 @@ Tversky score picks the one remaining free scale.
 returns a ``PipelineResult`` holding every intermediate state (both
 branches' masks/keypoints/tips/rays, the registration fit, the final
 source-space homography, and a GT corner-error evaluation when available),
-which ``visualization.py``'s functions turn into the plots notebook 40
-built by hand. Meant to be run over many cases (a cannula test subset) to
+which ``visualization.py``'s functions plot. Meant to be run over many cases (a cannula test subset) to
 compare deviations -- a different ``TipDefiner``, a different Tversky
 alpha/beta, a different anchor-slide bound -- against this same baseline.
 """

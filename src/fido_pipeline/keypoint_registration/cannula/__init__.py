@@ -6,7 +6,7 @@ extraction, tip definition, ray estimation, registration, visualization)
 is fully generic, but which checkpoints to load and which hyperparameters
 to use is genuinely tool-specific -- a forceps pipeline will want its own
 ``TipDefiner`` policy (bilateral tips, not one). This module IS the
-validated cannula standard (notebook 40), fixed and non-configurable
+validated cannula standard, fixed and non-configurable
 except for case selection and the checkpoints/device to load: tip
 definition, ray estimation, and scoring are not knobs here, they're facts
 about how cannula registration works.
@@ -33,7 +33,7 @@ CF_RUN_ID = "tool_keypoints_02__cf"
 OCT_RUN_ID = "mask_tip_keypoints_02__oct_tips_junction"
 OCT_KEYPOINT_CHANNEL_NAMES = ("tip", "junction")
 OCT_NATIVE_SHAPE = (128, 512)      # (height, width) -- matches the OCT tip model's own training shape
-OCT_RESAMPLE_SHAPE = (512, 512)    # (height, width) -- matches notebook 34's skeleton-comparison convention
+OCT_RESAMPLE_SHAPE = (512, 512)    # (height, width)n
 
 TIP_CORRECTION_RADIUS_PX = 2.0      # CorrectedTipDefiner.smoothing_radius_px, both branches
 RAY_RADIUS_PX = 128.0                # MaskRadiusRayEstimator's neighborhood radius, both branches
@@ -47,7 +47,7 @@ def build_pipeline(
     device: torch.device | None = None, provider_device: str = "auto",
     evaluate_against_ground_truth: bool = True,
 ) -> ToolKeypointRegistrationPipeline:
-    """Assemble the validated cannula standard pipeline (notebook 40): the
+    """Assemble the validated cannula standard pipeline: the
     production ensemble segmenters, ``tool_keypoints_02__cf``'s image-input
     CF model, ``mask_tip_keypoints_02__oct_tips_junction``'s mask-input OCT
     model, ``CorrectedTipDefiner(smoothing_radius_px=2.0)`` tip resolution on

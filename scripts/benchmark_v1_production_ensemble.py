@@ -3,16 +3,9 @@
 (``production_pipeline_recipe`` -- the exact 9-branch decision tree,
 ``object_consistency`` postprocessing, ``keep_largest_component=False``,
 ``production_ensemble_01`` checkpoints), for a fair, apples-to-apples
-comparison against ``benchmark_v2_pipeline.py`` on the SAME checkpoints.
+comparison against the v2 benchmarks on the SAME checkpoints.
 
-This is NOT ``benchmark_final_pipeline.py`` -- that script hardcodes an
-OLDER, DIFFERENT recipe (``hierarchy_redesign_01`` single-model checkpoints,
-different Dice class weights/reprojection threshold/RoMa settings) that
-predates the tuning ``production_pipeline_recipe`` and
-``fido_task2_v4.zip`` both actually ship. Comparing v2 against THAT would
-confound registration-logic differences with segmentation-checkpoint/
-hyperparameter differences. This script isolates the registration logic
-alone: same checkpoints, same Dice weights, same RoMa/crop/threshold
+This isolates the registration logic alone: same checkpoints, same Dice weights, same RoMa/crop/threshold
 settings as v2 reuses verbatim for ``tool_guided_vessel``/``vessel_primary``
 -- the only thing that differs from v2 is the absence of v2's new
 preprocessing chain (endoilluminator handling, unified object consistency
@@ -30,17 +23,10 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from fido_pipeline.benchmarking import ChallengePipelineBenchmarkRunner
+from fido_pipeline.benchmarking import (
+    ChallengePipelineBenchmarkRunner, ProjectionCacheFidoDataset, use_precomputed_oct_projections,
+)
 from fido_pipeline.deployment import production_pipeline_recipe
-
-
-def use_precomputed_oct_projections(pipeline) -> None:
-    from fido_pipeline.deployment import CompositeMaskProvider, PrecomputedOCTProjectionPreprocessor
-
-    provider = pipeline.oct_mask_provider
-    specialists = provider.providers if isinstance(provider, CompositeMaskProvider) else (provider,)
-    for specialist in specialists:
-        specialist.preprocessor = PrecomputedOCTProjectionPreprocessor(flip_horizontal=True)
 
 
 def main() -> None:
@@ -56,8 +42,6 @@ def main() -> None:
     parser.add_argument("--case-ids", nargs="*", default=None)
     parser.add_argument("--projection-cache", type=Path, default=Path("data/processed/oct_projections_mean_std_max"))
     args = parser.parse_args()
-
-    from benchmark_final_pipeline import ProjectionCacheFidoDataset
 
     recipe = production_pipeline_recipe(
         train_root=args.train_root, roma_repository=args.roma_repository, device=args.device,

@@ -69,7 +69,7 @@ def parse_args() -> argparse.Namespace:
         "--projection-cache", type=Path,
         default=Path("data/processed/oct_projections_mean_std_max"),
         help="Precomputed mean/std/max OCT projection cache (required for --modality oct; "
-        "raw OCT volumes are pruned on remote once this cache exists).",
+        "raw OCT volumes may be pruned once this cache exists).",
     )
     parser.add_argument("--test-scenario", default="Scenario_10")
     parser.add_argument("--validation-fraction", type=float, default=0.15)

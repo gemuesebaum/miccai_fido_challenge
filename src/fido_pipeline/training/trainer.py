@@ -242,7 +242,7 @@ class SegmentationTrainer:
         if self.ema_model is not None:
             self._checkpoint("final_ema.pt", final_epoch, history, model_variant="ema")
             # Backward-compatible alias without serializing the same large
-            # state dict twice on quota-constrained cluster filesystems.
+            # state dict twice on quota-constrained filesystems.
             self._checkpoint_alias("final_ema.pt", "final.pt")
         else:
             self._checkpoint("final_ema.pt", final_epoch, history, model_variant="standard")

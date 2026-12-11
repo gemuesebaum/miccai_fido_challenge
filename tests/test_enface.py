@@ -50,29 +50,5 @@ def test_robust_bscan_offset_reduces_stripes_and_preserves_dark_feature() -> Non
     assert corrected[:, 7].mean() < corrected[:, [6, 8]].mean()
 
 
-def test_xoct_adapter_with_backend_double() -> None:
-    from fido_pipeline.enface import XOCTGenerator
-
-    class Backend:
-        def predict(self, normalized_volume):
-            assert normalized_volume.shape == (256, 256, 256)
-            return ((normalized_volume + 1) / 2).astype(np.float32)
-
-    result = XOCTGenerator(Backend()).generate(make_case())
-    assert result.image.shape == (12, 16)
-    assert result.method == "xoct_mean"
-    assert result.diagnostics["model_shape"] == (256, 256, 256)
 
 
-def test_xoct_checkpoint_manager_is_lazy(tmp_path) -> None:
-    from fido_pipeline.enface import XOCTCheckpointManager
-
-    manager = XOCTCheckpointManager(tmp_path)
-    with pytest.raises(FileNotFoundError, match="absent"):
-        manager.resolve("3m", download=False)
-    checkpoint = manager.path("3m")
-    checkpoint.parent.mkdir(parents=True)
-    checkpoint.write_bytes(b"x" * 2048)
-    assert manager.resolve("3m", download=False) == checkpoint
-    with pytest.raises(ValueError, match="3m.*6m"):
-        manager.path("invalid")

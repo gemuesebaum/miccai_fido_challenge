@@ -6,7 +6,6 @@ import math
 from time import perf_counter
 
 import numpy as np
-from numpy.typing import NDArray
 
 from .baseclass import RegistrationResult
 from .class_dice import _homography_from_four_points, _squareness_penalty, _transform_points

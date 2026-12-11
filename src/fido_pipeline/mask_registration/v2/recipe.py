@@ -40,7 +40,7 @@ CLASS_NAMES = ("vessels", "ilm", "forceps", "endoilluminator", "cannula")
 
 @dataclass(slots=True)
 class PipelineRecipeV2:
-    """The tunable knobs -- mirrors notebook 25's own "every parameter
+    """The tunable knobs -- mirrors the v1 recipe's "every parameter
     visible" cell, but for v2. Most of these are fixed at their validated
     values; the ones actually worth touching in a trial are called out per
     field.
@@ -82,7 +82,7 @@ class PipelineRecipeV2:
     # "color": SemanticColorRepresentation (v1's own default -- each active
     # class rendered in its own fixed color). "binary": BinaryUnionRepresentation
     # (every active class unioned into one plain binary foreground mask, no
-    # per-class identity) -- validated this session to fix a numerical
+    # per-class identity) -- validated on the full benchmark to fix a numerical
     # instability in tool_guided_vessel's Dice refinement (occasional
     # exploded homographies) without hurting, and mildly helping, overall
     # AUC. SemanticEndpointEvidenceFilter's same-class check reads the
@@ -93,7 +93,7 @@ class PipelineRecipeV2:
     # Overrides the shared ClassAwareDiceRefiner's class_weights (v1's own
     # default: {"vessels": 7.32, "forceps": 1.0, "endoilluminator": 0.5,
     # "cannula": 0.5}, ILM implicitly 1.0). None leaves v1's default
-    # untouched. Validated this session: {"vessels": 10.0, "ilm": 1.0,
+    # untouched. Validated on the full benchmark: {"vessels": 10.0, "ilm": 1.0,
     # "forceps": 1.0, "endoilluminator": 1.0, "cannula": 1.0} (a plain 10:1
     # vessel:everything-else ratio) outperformed both v1's own weights and
     # an all-zero-except-vessels weighting, on the full 1214-case population
@@ -116,8 +116,7 @@ class PipelineRecipeV2:
     # session's originally validated result, +0.066 mean AUC over plain
     # RoMa/similarity). "pca_boundary": no tip-detection model at all --
     # segmentation-only PCA axis + boundary heuristic + radius-bounded
-    # refinement (notebook 44's exploration, promoted to
-    # keypoint_registration.pca_boundary). "keypoint_ray_then_pca_boundary":
+    # refinement (keypoint_registration.pca_boundary). "keypoint_ray_then_pca_boundary":
     # try tip-detection first, fall back to the PCA-boundary method (which
     # only fails on a degenerate/empty mask -- rare) when tip detection
     # itself fails, and only fall back to plain RoMa/similarity if THAT
@@ -132,7 +131,7 @@ class PipelineRecipeV2:
     # TipAxisTverskyRegistrar's own docstring, which no longer computes
     # plain Tversky at all); beta weights recall, 1-beta weights precision.
     cannula_precision_recall_beta: float = 0.25
-    # Closes the unbounded-scale-search degenerate mode found this session
+    # Closes the unbounded-scale-search degenerate mode found in benchmarking
     # (blow the OCT mask up until it coincidentally covers enough of CF to
     # score well, at 500+ px actual error) -- see TipAxisTverskyRegistrar's
     # own class default (0.1, 30.0) vs this validated bound.
@@ -168,8 +167,7 @@ def _build_cannula_keypoint_pipeline(recipe: PipelineRecipeV2):
     # (precision/recall beta=0.25, rotation freedom +/-5deg, tip correction
     # 2.0px, scale bounds (0.1, 3.0)). v2 still wants these as its OWN
     # tunable recipe fields, so mutate the built pipeline in place instead
-    # of passing overrides through build_pipeline (same pattern already
-    # used throughout this session's benchmarking scripts, e.g. the shared
+    # of passing overrides through build_pipeline (same pattern as the
     # ClassAwareDiceRefiner patch).
     pipeline = cannula.build_pipeline(
         train_root=recipe.train_root, roma_repository=recipe.roma_repository, provider_device=recipe.device,
@@ -187,8 +185,8 @@ def _build_cannula_keypoint_pipeline(recipe: PipelineRecipeV2):
 
 def _build_cannula_pca_boundary_pipeline(recipe: PipelineRecipeV2):
     """No tip-detection model at all -- segmentation-only PCA axis +
-    boundary heuristic + radius-bounded refinement (notebook 44's
-    exploration, promoted to ``keypoint_registration.pca_boundary``).
+    boundary heuristic + radius-bounded refinement
+    (``keypoint_registration.pca_boundary``).
     Coexists with ``_build_cannula_keypoint_pipeline`` above; selected via
     ``recipe.cannula_tool_only_method``."""
     from fido_pipeline.keypoint_registration import pca_boundary
@@ -368,7 +366,7 @@ class V2RegistrationPipeline:
     """Same ``predict(oct_volume, fundus_image) -> FidoPipelineResult``
     contract as ``FidoRegistrationPipeline`` (drop-in for
     ``ChallengePipelineBenchmarkRunner`` and everything else built around
-    that interface this session), with the new preprocessing chain inserted
+    that interface), with the new preprocessing chain inserted
     between mask fusion and evidence analysis, and the raw case threaded to
     ``tool_only_dispatch`` for the one branch that needs it.
     """

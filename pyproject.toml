@@ -1,7 +1,8 @@
 [project]
 name = "fido-pipeline"
 version = "0.1.0"
-description = "Standalone experimentation pipeline for FIDO iOCT-to-fundus registration"
+license = "MIT"
+description = "iOCT-to-fundus registration for the MICCAI 2026 FIDO Challenge (Task 2)"
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
 dependencies = [
@@ -12,38 +13,30 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["nbformat>=5.10", "pytest>=8"]
-notebook = ["ipykernel>=6.29", "jupyterlab>=4.2", "matplotlib>=3.10,<3.11"]
-xoct = ["torch==2.7.0"]
-roma = [
+# Everything the registration pipeline needs at inference time, including RoMa v2.
+pipeline = [
     "einops>=0.8.1",
+    "monai>=1.4,<2",
     "rich>=14.2",
+    "scikit-image>=0.24",
+    "scipy>=1.13",
     "torch==2.7.0",
     "torchvision==0.22.0",
     "tqdm>=4.67",
 ]
-lightglue = [
-    "kornia>=0.8,<0.9",
-    "torch==2.7.0",
-    "torchvision==0.22.0",
-]
-registration = ["SimpleITK>=2.4,<3"]
-skeleton = ["scikit-image>=0.24", "skan>=0.13"]
 training = [
-    "hydra-core>=1.3,<2",
-    "monai>=1.4,<2",
-    "scipy>=1.13",
+    "fido-pipeline[pipeline]",
     "tensorboard>=2.18,<3",
-    "torch==2.7.0",
-    "torchvision==0.22.0",
 ]
 hpo = ["optuna>=4,<5"]
-vascx = [
-    "torch==2.7.0",
-    "torchvision==0.22.0",
-    "retinalysis-fundusprep",
-    "retinalysis-inference",
+notebook = [
+    "imageio>=2.37",
+    "imageio-ffmpeg>=0.6",
+    "ipykernel>=6.29",
+    "jupyterlab>=4.2",
+    "matplotlib>=3.10,<3.11",
 ]
+dev = ["pytest>=8"]
 
 [build-system]
 requires = ["hatchling>=1.25"]
@@ -54,3 +47,6 @@ packages = ["src/fido_pipeline"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# slow tests train on the real data; run them with: pytest -m slow
+addopts = "-m 'not slow'"
+markers = ["slow: trains on real FIDO data (needs data/raw, minutes on CPU)"]

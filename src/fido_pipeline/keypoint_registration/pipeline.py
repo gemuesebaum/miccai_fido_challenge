@@ -51,9 +51,8 @@ def compose_source_homography(
     (``deployment/pipeline.py``): ``inv(fundus.source_to_mask) @ mask_h
     @ oct.source_to_mask`` -- using the real, already-resolved
     ``source_to_mask`` matrices on each ``MaskPrediction`` rather than
-    re-deriving the official normalized-square convention by hand (see
-    notebook 40's own investigation of getting this wrong the first
-    time). ``mask_h`` bridges a working-space homography (OCT working
+    re-deriving the official normalized-square convention by hand
+    (easy to get wrong). ``mask_h`` bridges a working-space homography (OCT working
     space -> CF working space, e.g. ``RegistrationFit.homography`` or a
     ``GradientTverskyRefiner``-refined version of it) to
     ``oct_result.segmentation.mask``'s own pixel space via a pure resize

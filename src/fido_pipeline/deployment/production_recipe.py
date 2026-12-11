@@ -1,17 +1,9 @@
-"""The current production pipeline -- single source of truth.
+"""The submitted (v1) pipeline -- single source of truth.
 
-"The 30 pipeline" (notebook 30's own recipe-construction cell: the
-``production_ensemble_01`` 3-split ensembles across all four segmentation
-tasks, ``object_consistency`` postprocessing, no largest-component
-filtering) is what actually registers images end to end -- it's what
-notebook 30 itself uses, and what several benchmark scripts this session
-(``cannula_tool_only_vs_keypoint_benchmark.py``,
-``benchmark_final_pipeline_dice_score_sweep.py``) rebuilt ad hoc, byte-for-
-byte identically, because there was nowhere shared to import it from.
-
-This module IS that shared place. Change a default here and every caller
-picks it up; a v2 pipeline should start by importing ``production_pipeline_recipe``
-and diffing against it (e.g. ``dataclasses.replace`` on the returned
+The ``production_ensemble_01`` 3-split ensembles across all four segmentation
+tasks, ``object_consistency`` postprocessing, no largest-component filtering.
+Change a default here and every caller picks it up; the v2 pipeline starts
+from ``production_pipeline_recipe`` and diffs against it (e.g. ``dataclasses.replace`` on the returned
 ``FidoPipelineRecipe``, or overriding one branch's ``.pipeline.recipe.<field>``
 -- see ``RegistrationBranch``'s own docstring), not by re-deriving the
 construction from scratch a fourth time.
@@ -27,7 +19,7 @@ PRODUCTION_RUN_ID = "production_ensemble_01"
 PRODUCTION_CHECKPOINT = "best"
 PRODUCTION_THRESHOLD = 0.5
 PRODUCTION_SPLIT_COUNT = 3
-# Notebook 30's own overrides on top of default_fido_pipeline_recipe's
+# Overrides on top of default_fido_pipeline_recipe's
 # defaults -- see that function's own docstring for what's left untouched
 # (refine_tool_only="never", follow_up_refiner=None, evidence_analyzer, ...).
 PRODUCTION_POSTPROCESSING = "object_consistency"
@@ -59,7 +51,7 @@ def production_pipeline_recipe(
     run_id: str = PRODUCTION_RUN_ID, checkpoint: str = PRODUCTION_CHECKPOINT,
     threshold: float = PRODUCTION_THRESHOLD, split_count: int = PRODUCTION_SPLIT_COUNT,
 ) -> FidoPipelineRecipe:
-    """The exact recipe notebook 30 builds by hand -- ``run_id``'s four
+    """The submitted recipe -- ``run_id``'s four
     ``split_count``-split ensembles (cf/oct x vessel_ilm/tools_no_ilm), fed
     into ``default_fido_pipeline_recipe`` with ``object_consistency``
     postprocessing and no largest-component filtering.

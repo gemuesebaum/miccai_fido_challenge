@@ -192,7 +192,7 @@ class SegmentedFidoCase:
     ) -> NDArray[np.float64]:
         """Map horizontally flipped projection pixels to stereo pixels.
 
-        The teammate export uses ``x_norm = 1 - 2*x/W`` and
+        The out-of-fold export uses ``x_norm = 1 - 2*x/W`` and
         ``y_norm = 2*y/H - 1``. ``projection_shape`` must match the moving RGB
         image passed to the matcher.
         """
@@ -206,7 +206,7 @@ class SegmentedFidoCase:
 
 
 class SegmentedFidoDataset(Sequence[SegmentedFidoCase]):
-    """Index paired teammate segmentations without eagerly loading their arrays."""
+    """Index paired out-of-fold segmentations without eagerly loading their arrays."""
 
     def __init__(self, root: str | Path, *, strict: bool = True) -> None:
         self.root = Path(root).resolve()
@@ -255,7 +255,7 @@ class SegmentedFidoDataset(Sequence[SegmentedFidoCase]):
     def find(self, case_id: str) -> SegmentedFidoCase:
         """Find a case, accepting case-insensitive and numeric frame aliases.
 
-        For example, ``scenario_01_0001`` resolves to the canonical teammate
+        For example, ``scenario_01_0001`` resolves to the canonical out-of-fold
         export ID ``Scenario_01_00001``.
         """
         requested = str(case_id).strip()

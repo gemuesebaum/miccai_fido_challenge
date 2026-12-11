@@ -20,7 +20,7 @@ from .baseclass import KeypointExtractor
 from .results import KeypointResult
 
 PRESENCE_THRESHOLD = 0.5
-HEATMAP_THRESHOLD = 0.1  # heuristic default, not tuned -- see notebooks 31/36/38's identical note
+HEATMAP_THRESHOLD = 0.1  # heuristic default, not tuned
 
 
 def _extract_candidates(
